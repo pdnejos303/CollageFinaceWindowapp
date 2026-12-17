@@ -339,6 +339,107 @@ class TestSevenUpgrades(BaseUITestCase):
         view.go_to_course_registration()
         self.assertEqual(nav_targets[-1], "registration")
 
+    # ------------------------------------------------------------------
+    # FOLLOW-UP: Editable Fee Presets, Compact POS Tables & Credit Pull
+    # ------------------------------------------------------------------
+    def test_editable_fee_presets_compact_table_and_credit_pull(self):
+        from ui.settings_view import SettingsAndBackupView
+
+        # 1. Seeded fee presets exist and CRUD works cleanly
+        presets = self.db.get_fee_presets()
+        self.assertGreaterEqual(len(presets), 3)
+        codes = {p["preset_code"] for p in presets}
+        self.assertIn("VC1", codes)
+        self.assertIn("HVC1", codes)
+
+        new_pid = self.db.save_fee_preset(
+            preset_name="ชุด ปวช.1 คอมพิวเตอร์พิเศษ",
+            items=[
+                {"fee_code": "SPVC-06", "item_name": "ค่ารักษาสภาพแวดล้อม", "quantity": 0, "unit_price": 330},
+                {"fee_code": "LAB-COM", "item_name": "ค่าบำรุงห้องปฏิบัติการคอมพิวเตอร์", "quantity": 0, "unit_price": 450},
+            ],
+            actor="admin",
+            role="ADMIN",
+        )
+        loaded = self.db.get_fee_preset(new_pid)
+        self.assertIsNotNone(loaded)
+        self.assertEqual(loaded["item_count"], 2)
+        self.assertAlmostEqual(loaded["total_amount"], 780.0)
+
+        # 2. POS view dynamic preset buttons, modal creation & compact table sizing
+        view = SmartReceiptPOSView(
+            self.root,
+            db=self.db,
+            session=self.session,
+            config=self.config,
+            webhook=MagicMock(),
+        )
+        view.pack()
+        self.root.update_idletasks()
+
+        # Compact table height when empty/small (no giant blank box)
+        self.assertEqual(int(view.table.tree.cget("height")), 3)
+
+        # Dynamic preset bar contains all presets including newly created one
+        self.assertGreaterEqual(len(view.preset_buttons_bar.winfo_children()), 4)
+        self.assertTrue(hasattr(view, "btn_manage_fee_presets"))
+        self.assertTrue(hasattr(view, "btn_save_cart_as_preset"))
+
+        # Load custom preset by ID into cart
+        with patch("ui.pos_view.show_toast"):
+            view.load_fee_preset(new_pid)
+        self.assertEqual(len(view.cart_items), 2)
+        self.assertEqual(int(view.table.tree.cget("height")), 3)
+
+        # Checklist shrinks cleanly for small curriculum (e.g. หลักสูตรระยะสั้น has 1 item)
+        view.on_change_curriculum("หลักสูตรระยะสั้น")
+        self.assertLessEqual(int(view.fee_checklist_scroll.cget("height")), 80)
+
+        # Open visual Fee Preset Manager modal, create a preset, and verify button updates
+        modal = view.open_fee_preset_manager_modal()
+        modal.start_new_action()
+        modal.ent_preset_name.insert(0, "ชุดทดสอบใหม่จากหน้าต่าง")
+        modal.ent_cust_name.insert(0, "ค่ากิจกรรมพิเศษ")
+        modal.ent_cust_price.delete(0, "end")
+        modal.ent_cust_price.insert(0, "250")
+        modal.add_custom_action()
+        with patch("ui.view_helpers._call_show_toast"):
+            modal.save_preset_action()
+        modal.destroy()
+
+        all_names = {p["preset_name"] for p in self.db.get_fee_presets()}
+        self.assertIn("ชุดทดสอบใหม่จากหน้าต่าง", all_names)
+
+        # 3. Pull credit fees from student's registered courses
+        students = self.db.get_students(limit=5)
+        self.assertTrue(students)
+        scode = students[0]["student_code"]
+        view.entry_stu_code.delete(0, "end")
+        view.entry_stu_code.insert(0, scode)
+        view.cart_items.clear()
+        with patch("ui.pos_view.show_toast"):
+            view.add_credit_fees_from_registered_courses()
+        self.assertGreaterEqual(len(view.cart_items), 1)
+
+        # 4. Batch & Settings views expose Fee Preset Manager too
+        bview = BatchClassReceiptView(self.root, db=self.db, session=self.session, config=self.config)
+        bview.pack()
+        self.assertTrue(hasattr(bview, "btn_batch_manage_presets"))
+        bview.load_saved_fee_preset(new_pid)
+        self.assertEqual(len(bview.classroom_fees), 2)
+
+        sview = SettingsAndBackupView(
+            self.root,
+            db=self.db,
+            session=self.session,
+            config=self.config,
+            webhook=MagicMock(),
+        )
+        sview.pack()
+        sview.switch_settings_tab("fees")
+        self.assertTrue(hasattr(sview, "btn_open_fee_presets"))
+        self.assertTrue(self.db.delete_fee_preset(new_pid, actor="admin", role="ADMIN"))
+
 
 if __name__ == "__main__":
     unittest.main()

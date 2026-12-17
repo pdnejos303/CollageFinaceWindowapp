@@ -62,6 +62,7 @@ from ui.view_helpers import (
     get_default_vc_fee_preset,
     make_dropdown,
     make_entry,
+    open_fee_preset_manager_dialog,
 )
 
 
@@ -662,7 +663,7 @@ class SmartReceiptPOSView(ConfigNotifyMixin, ctk.CTkFrame):
         self.opt_dept.grid(row=3, column=3, sticky="ew", pady=5)
 
         # ==================================================================
-        # 1.3 การ์ดเพิ่มรายการค่าธรรมเนียม (ส่วนที่ 2 - ติ๊กเลือกหลายรายการไว + เพิ่มกำหนดเอง)
+        # 1.3 การ์ดเพิ่มรายการค่าธรรมเนียม (ส่วนที่ 2 - ชุดสำเร็จรูป + ติ๊กหลายรายการ + กำหนดเอง)
         # ==================================================================
         item_card = ctk.CTkFrame(
             self.scroll_normal,
@@ -671,11 +672,11 @@ class SmartReceiptPOSView(ConfigNotifyMixin, ctk.CTkFrame):
             border_width=1,
             border_color=AppTheme.COLOR_BORDER,
         )
-        item_card.pack(side="top", fill="x", pady=(0, 10))
+        item_card.pack(side="top", fill="x", pady=(0, 8))
         self.part2_fee_card = item_card
 
         i_header_box = ctk.CTkFrame(item_card, fg_color="transparent")
-        i_header_box.pack(fill="x", padx=20, pady=(14, 8))
+        i_header_box.pack(fill="x", padx=18, pady=(10, 6))
 
         ctk.CTkLabel(
             i_header_box,
@@ -685,45 +686,90 @@ class SmartReceiptPOSView(ConfigNotifyMixin, ctk.CTkFrame):
             anchor="w",
         ).pack(side="left")
 
-        # Quick Preset & Credit Settings Buttons on Header
         p_quick = ctk.CTkFrame(i_header_box, fg_color="transparent")
         p_quick.pack(side="right")
 
-        ctk.CTkButton(
+        self.btn_pull_student_credits = ctk.CTkButton(
             p_quick,
-            text="ชุด ปวช. (฿1,130)",
+            text="📚 ดึงค่าหน่วยกิตจากรายวิชาที่ลง",
             height=28,
             corner_radius=AppTheme.RADIUS_BTN,
-            fg_color=AppTheme.COLOR_SECONDARY_BG,
-            hover_color=AppTheme.COLOR_SECONDARY_HOVER,
-            text_color=AppTheme.COLOR_SECONDARY_TEXT,
-            font=(AppTheme.FONT_FAMILY, 12, "bold"),
-            command=lambda: self.load_fee_preset("VC1"),
-        ).pack(side="left", padx=(0, 6))
+            fg_color="#EEF2FF",
+            hover_color="#E0E7FF",
+            border_width=1,
+            border_color="#C7D2FE",
+            text_color="#3730A3",
+            font=(AppTheme.FONT_FAMILY, 11, "bold"),
+            command=self.add_credit_fees_from_registered_courses,
+        )
+        self.btn_pull_student_credits.pack(side="left", padx=(0, 6))
 
         ctk.CTkButton(
             p_quick,
-            text="ชุด ปวส. (฿1,550)",
-            height=28,
-            corner_radius=AppTheme.RADIUS_BTN,
-            fg_color=AppTheme.COLOR_SECONDARY_BG,
-            hover_color=AppTheme.COLOR_SECONDARY_HOVER,
-            text_color=AppTheme.COLOR_SECONDARY_TEXT,
-            font=(AppTheme.FONT_FAMILY, 12, "bold"),
-            command=lambda: self.load_fee_preset("HVC1"),
-        ).pack(side="left", padx=(0, 6))
-
-        ctk.CTkButton(
-            p_quick,
-            text="⚙️ จัดการค่าธรรมเนียม/หน่วยกิต",
+            text="⚙️ ตั้งค่าราคา/หน่วยกิต",
             height=28,
             corner_radius=AppTheme.RADIUS_BTN,
             fg_color=AppTheme.COLOR_NEUTRAL_BTN,
             hover_color=AppTheme.COLOR_NEUTRAL_BTN_HOVER,
             text_color=AppTheme.COLOR_TEXT_SECONDARY,
-            font=(AppTheme.FONT_FAMILY, 12, "bold"),
+            font=(AppTheme.FONT_FAMILY, 11, "bold"),
             command=self._go_to_fee_settings,
         ).pack(side="left")
+
+        # ------------------------------------------------------------------
+        # 0. แถบชุดรายการสำเร็จรูปที่แก้ไขได้ (Editable 1-Click Fee Presets Bar)
+        # ------------------------------------------------------------------
+        preset_strip = ctk.CTkFrame(
+            item_card,
+            fg_color="#F8FAFC",
+            corner_radius=AppTheme.RADIUS,
+            border_width=1,
+            border_color=AppTheme.COLOR_BORDER,
+        )
+        preset_strip.pack(fill="x", padx=18, pady=(0, 8))
+
+        p_strip_in = ctk.CTkFrame(preset_strip, fg_color="transparent")
+        p_strip_in.pack(fill="x", padx=10, pady=6)
+
+        ctk.CTkLabel(
+            p_strip_in,
+            text="⚡ ชุดสำเร็จรูป:",
+            font=(AppTheme.FONT_FAMILY, 12, "bold"),
+            text_color=AppTheme.COLOR_ACCENT,
+        ).pack(side="left", padx=(0, 8))
+
+        self.preset_buttons_bar = ctk.CTkFrame(p_strip_in, fg_color="transparent")
+        self.preset_buttons_bar.pack(side="left", fill="x", expand=True)
+
+        self.btn_save_cart_as_preset = ctk.CTkButton(
+            p_strip_in,
+            text="💾 บันทึกตารางเป็นชุดใหม่",
+            width=155,
+            height=28,
+            corner_radius=AppTheme.RADIUS_BTN,
+            fg_color="#ECFDF5",
+            hover_color="#D1FAE5",
+            border_width=1,
+            border_color="#A7F3D0",
+            text_color="#047857",
+            font=(AppTheme.FONT_FAMILY, 11, "bold"),
+            command=self.save_current_cart_as_preset,
+        )
+        self.btn_save_cart_as_preset.pack(side="right", padx=(6, 0))
+
+        self.btn_manage_fee_presets = ctk.CTkButton(
+            p_strip_in,
+            text="✏️ เพิ่ม / แก้ไขชุดสำเร็จรูป",
+            width=165,
+            height=28,
+            corner_radius=AppTheme.RADIUS_BTN,
+            fg_color=AppTheme.COLOR_PRIMARY_BLUE,
+            hover_color=AppTheme.COLOR_PRIMARY_BLUE_HOVER,
+            text_color="#FFFFFF",
+            font=(AppTheme.FONT_FAMILY, 11, "bold"),
+            command=self.open_fee_preset_manager_modal,
+        )
+        self.btn_manage_fee_presets.pack(side="right")
 
         # ------------------------------------------------------------------
         # A. แผงติ๊กเลือกหลายรายการพร้อมกัน (Quick Multi-Select Fee Checklist)
@@ -743,8 +789,8 @@ class SmartReceiptPOSView(ConfigNotifyMixin, ctk.CTkFrame):
             picker_top,
             values=["ทุกหลักสูตร"] + self.curricula + ["กำหนดเอง / อื่นๆ"],
             variable=self.curriculum_var,
-            width=210,
-            height=34,
+            width=205,
+            height=32,
             font_size=12,
             command=self.on_change_curriculum,
         )
@@ -752,8 +798,8 @@ class SmartReceiptPOSView(ConfigNotifyMixin, ctk.CTkFrame):
 
         self.ent_fee_picker_search = make_entry(
             picker_top,
-            width=185,
-            height=34,
+            width=170,
+            height=32,
             font_size=12,
             bold=False,
             placeholder_text="🔍 ค้นหารายการค่าธรรมเนียม...",
@@ -764,8 +810,8 @@ class SmartReceiptPOSView(ConfigNotifyMixin, ctk.CTkFrame):
         ctk.CTkButton(
             picker_top,
             text="☑️ ติ๊กทั้งหมด",
-            width=96,
-            height=34,
+            width=92,
+            height=32,
             corner_radius=AppTheme.RADIUS_BTN,
             fg_color=AppTheme.COLOR_SECONDARY_BG,
             hover_color=AppTheme.COLOR_SECONDARY_HOVER,
@@ -777,8 +823,8 @@ class SmartReceiptPOSView(ConfigNotifyMixin, ctk.CTkFrame):
         ctk.CTkButton(
             picker_top,
             text="⬜ ล้างติ๊ก",
-            width=82,
-            height=34,
+            width=78,
+            height=32,
             corner_radius=AppTheme.RADIUS_BTN,
             fg_color=AppTheme.COLOR_NEUTRAL_BTN,
             hover_color=AppTheme.COLOR_NEUTRAL_BTN_HOVER,
@@ -790,8 +836,8 @@ class SmartReceiptPOSView(ConfigNotifyMixin, ctk.CTkFrame):
         self.btn_add_checked_fees = ctk.CTkButton(
             picker_top,
             text="➕ เพิ่มที่ติ๊กทั้งหมด (0 รายการ)",
-            width=235,
-            height=34,
+            width=225,
+            height=32,
             corner_radius=AppTheme.RADIUS_BTN,
             fg_color=AppTheme.COLOR_PRIMARY_BLUE,
             hover_color=AppTheme.COLOR_PRIMARY_BLUE_HOVER,
@@ -802,27 +848,27 @@ class SmartReceiptPOSView(ConfigNotifyMixin, ctk.CTkFrame):
         self.btn_add_checked_fees.pack(side="left")
 
         # Checklist Column Header
-        chk_hdr = ctk.CTkFrame(item_card, fg_color="#1E293B", corner_radius=0, height=30)
+        chk_hdr = ctk.CTkFrame(item_card, fg_color="#1E293B", corner_radius=0, height=28)
         chk_hdr.pack(fill="x", padx=18, pady=(0, 0))
         chk_hdr.pack_propagate(False)
-        ctk.CTkLabel(chk_hdr, text="  ติ๊กเลือกรายการค่าธรรมเนียม (เลือกได้หลายรายการพร้อมกัน)", font=(AppTheme.FONT_FAMILY, 12, "bold"), text_color="#F8FAFC", anchor="w").pack(side="left", fill="x", expand=True, padx=(8, 4))
+        ctk.CTkLabel(chk_hdr, text="  ติ๊กเลือกรายการค่าธรรมเนียม (เลือกได้หลายรายการพร้อมกัน)", font=(AppTheme.FONT_FAMILY, 11, "bold"), text_color="#F8FAFC", anchor="w").pack(side="left", fill="x", expand=True, padx=(8, 4))
         ctk.CTkLabel(chk_hdr, text="หน่วยกิต/จำนวน", width=96, font=(AppTheme.FONT_FAMILY, 11, "bold"), text_color="#F8FAFC", anchor="center").pack(side="left", padx=4)
         ctk.CTkLabel(chk_hdr, text="ราคา/หน่วย (บ.)", width=106, font=(AppTheme.FONT_FAMILY, 11, "bold"), text_color="#F8FAFC", anchor="center").pack(side="left", padx=4)
         ctk.CTkLabel(chk_hdr, text="เพิ่มด่วน", width=78, font=(AppTheme.FONT_FAMILY, 11, "bold"), text_color="#F8FAFC", anchor="center").pack(side="left", padx=(4, 14))
 
-        # Scrollable Multi-Select Fee Checklist
+        # Scrollable Multi-Select Fee Checklist (auto-sized dynamically so no giant blank gap)
         self.fee_checklist_scroll = ctk.CTkScrollableFrame(
             item_card,
-            height=165,
+            height=135,
             fg_color="#F8FAFC",
             corner_radius=0,
             border_width=1,
             border_color=AppTheme.COLOR_BORDER,
         )
-        self.fee_checklist_scroll.pack(fill="x", padx=18, pady=(0, 10))
+        self.fee_checklist_scroll.pack(fill="x", padx=18, pady=(0, 8))
 
         # ------------------------------------------------------------------
-        # B. แถบเพิ่มรายการกำหนดเอง (Custom / Single Item Entry)
+        # B. แถบเพิ่มรายการกำหนดเองแบบแถวเดียวกะทัดรัด (Compact Single-Row Custom Entry)
         # ------------------------------------------------------------------
         custom_box = ctk.CTkFrame(
             item_card,
@@ -831,88 +877,79 @@ class SmartReceiptPOSView(ConfigNotifyMixin, ctk.CTkFrame):
             border_width=1,
             border_color=AppTheme.COLOR_BORDER,
         )
-        custom_box.pack(fill="x", padx=18, pady=(0, 14))
+        custom_box.pack(fill="x", padx=18, pady=(0, 10))
+
+        r_cust = ctk.CTkFrame(custom_box, fg_color="transparent")
+        r_cust.pack(fill="x", padx=10, pady=7)
 
         ctk.CTkLabel(
-            custom_box,
-            text="✏️ เพิ่มรายการกำหนดเอง / เลือกรายการเดี่ยว:",
+            r_cust,
+            text="✏️ เพิ่มกำหนดเอง:",
             font=(AppTheme.FONT_FAMILY, 12, "bold"),
             text_color=AppTheme.COLOR_TEXT_SECONDARY,
-            anchor="w",
-        ).pack(fill="x", padx=12, pady=(8, 4))
+        ).pack(side="left", padx=(0, 6))
 
-        tbl_item = ctk.CTkFrame(custom_box, fg_color="transparent")
-        tbl_item.pack(fill="x", padx=12, pady=(0, 10))
-        tbl_item.grid_columnconfigure(1, weight=2)
-        tbl_item.grid_columnconfigure(3, weight=1)
-
-        # Row 0: เลือกจากคลัง (ย่อ) + ชื่อรายการในใบเสร็จ
-        ctk.CTkLabel(tbl_item, text="ดึงจากคลัง:", font=(AppTheme.FONT_FAMILY, 12, "bold"), text_color=AppTheme.COLOR_TEXT_SECONDARY, anchor="w").grid(row=0, column=0, sticky="w", padx=(0, 6), pady=3)
         self.fee_item_var = ctk.StringVar(value="")
         self.opt_fee_item = make_dropdown(
-            tbl_item,
+            r_cust,
             values=["-"],
             variable=self.fee_item_var,
-            height=32,
-            font_size=12,
+            width=180,
+            height=30,
+            font_size=11,
+            bold=False,
             command=self.on_select_fee_item,
         )
-        self.opt_fee_item.grid(row=0, column=1, sticky="ew", padx=(0, 12), pady=3)
+        self.opt_fee_item.pack(side="left", padx=(0, 6))
 
-        ctk.CTkLabel(tbl_item, text="ชื่อรายการ:", font=(AppTheme.FONT_FAMILY, 12, "bold"), text_color=AppTheme.COLOR_TEXT_SECONDARY, anchor="w").grid(row=0, column=2, sticky="w", padx=(0, 6), pady=3)
         self.entry_item_name = make_entry(
-            tbl_item,
-            height=32,
+            r_cust,
+            height=30,
             font_size=12,
             bold=True,
-            placeholder_text="พิมพ์ชื่อรายการกำหนดเอง...",
+            placeholder_text="ชื่อรายการในใบเสร็จ...",
         )
-        self.entry_item_name.grid(row=0, column=3, sticky="ew", pady=3)
+        self.entry_item_name.pack(side="left", fill="x", expand=True, padx=(0, 6))
 
-        # Row 1: หน่วยกิต/จำนวน + ราคาต่อหน่วย + รวมเงิน + ปุ่มเพิ่ม
-        r_cust_nums = ctk.CTkFrame(custom_box, fg_color="transparent")
-        r_cust_nums.pack(fill="x", padx=12, pady=(0, 10))
-
-        ctk.CTkLabel(r_cust_nums, text="หน่วยกิต/จำนวน:", font=(AppTheme.FONT_FAMILY, 12, "bold"), text_color=AppTheme.COLOR_TEXT_SECONDARY).pack(side="left", padx=(0, 6))
-        self.entry_qty = make_entry(r_cust_nums, width=85, height=32, font_size=12, bold=True)
-        self.entry_qty.pack(side="left", padx=(0, 14))
+        ctk.CTkLabel(r_cust, text="จำนวน:", font=(AppTheme.FONT_FAMILY, 11, "bold"), text_color=AppTheme.COLOR_TEXT_SECONDARY).pack(side="left", padx=(0, 3))
+        self.entry_qty = make_entry(r_cust, width=60, height=30, font_size=12, bold=True)
+        self.entry_qty.pack(side="left", padx=(0, 6))
         self.entry_qty.insert(0, "0")
         self.entry_qty.bind("<KeyRelease>", self._update_line_total_preview)
 
-        ctk.CTkLabel(r_cust_nums, text="ราคา/หน่วย (บาท):", font=(AppTheme.FONT_FAMILY, 12, "bold"), text_color=AppTheme.COLOR_TEXT_SECONDARY).pack(side="left", padx=(0, 6))
-        self.entry_unit_price = make_entry(r_cust_nums, width=120, height=32, font_size=12, bold=True)
-        self.entry_unit_price.pack(side="left", padx=(0, 14))
+        ctk.CTkLabel(r_cust, text="ราคา:", font=(AppTheme.FONT_FAMILY, 11, "bold"), text_color=AppTheme.COLOR_TEXT_SECONDARY).pack(side="left", padx=(0, 3))
+        self.entry_unit_price = make_entry(r_cust, width=92, height=30, font_size=12, bold=True)
+        self.entry_unit_price.pack(side="left", padx=(0, 6))
         self.entry_unit_price.insert(0, "0.00")
         self.entry_unit_price.bind("<KeyRelease>", self._update_line_total_preview)
         self.entry_unit_price.bind("<Return>", lambda _e: self.add_selected_fee_to_cart())
 
-        ctk.CTkLabel(r_cust_nums, text="รวม:", font=(AppTheme.FONT_FAMILY, 12, "bold"), text_color=AppTheme.COLOR_TEXT_SECONDARY).pack(side="left", padx=(0, 6))
         badge_tot = ctk.CTkFrame(
-            r_cust_nums,
-            height=32,
-            width=110,
+            r_cust,
+            height=30,
+            width=92,
             corner_radius=AppTheme.RADIUS,
             fg_color="#EFF6FF",
             border_width=1,
             border_color=AppTheme.COLOR_SECONDARY_BORDER,
         )
-        badge_tot.pack(side="left", padx=(0, 10))
+        badge_tot.pack(side="left", padx=(0, 6))
         badge_tot.pack_propagate(False)
 
         self.lbl_item_total = ctk.CTkLabel(
             badge_tot,
             text="฿0.00",
-            font=(AppTheme.FONT_FAMILY, 13, "bold"),
+            font=(AppTheme.FONT_FAMILY, 12, "bold"),
             text_color=AppTheme.COLOR_ACCENT,
             anchor="center",
         )
         self.lbl_item_total.pack(fill="both", expand=True)
 
         btn_add = ctk.CTkButton(
-            r_cust_nums,
-            text="➕ เพิ่มรายการกำหนดเอง",
-            height=32,
-            width=170,
+            r_cust,
+            text="➕ เพิ่ม",
+            height=30,
+            width=82,
             corner_radius=AppTheme.RADIUS_BTN,
             fg_color=AppTheme.COLOR_SECONDARY_BG,
             hover_color=AppTheme.COLOR_SECONDARY_HOVER,
@@ -922,10 +959,10 @@ class SmartReceiptPOSView(ConfigNotifyMixin, ctk.CTkFrame):
             font=(AppTheme.FONT_FAMILY, 12, "bold"),
             command=self.add_selected_fee_to_cart,
         )
-        btn_add.pack(side="right")
+        btn_add.pack(side="left")
 
         # ==================================================================
-        # 1.4 ส่วนที่แสดงรายละเอียดใบเสร็จรับเงิน (ตารางรายการค่าธรรมเนียม - ด้านล่าง)
+        # 1.4 ส่วนที่แสดงรายละเอียดใบเสร็จรับเงิน (ตารางรายการค่าธรรมเนียม - ปรับความสูงอัตโนมัติไม่เหลือที่ว่าง)
         # ==================================================================
         table_card = ctk.CTkFrame(
             self.scroll_normal,
@@ -934,10 +971,10 @@ class SmartReceiptPOSView(ConfigNotifyMixin, ctk.CTkFrame):
             border_width=1,
             border_color=AppTheme.COLOR_BORDER,
         )
-        table_card.pack(side="top", fill="x", pady=(0, 8))
+        table_card.pack(side="top", fill="x", pady=(0, 6))
 
         tbl_top = ctk.CTkFrame(table_card, fg_color="transparent")
-        tbl_top.pack(fill="x", padx=18, pady=(12, 6))
+        tbl_top.pack(fill="x", padx=18, pady=(10, 4))
 
         ctk.CTkLabel(
             tbl_top,
@@ -951,7 +988,7 @@ class SmartReceiptPOSView(ConfigNotifyMixin, ctk.CTkFrame):
             tbl_top,
             text="ล้างรายการทั้งหมด",
             width=112,
-            height=28,
+            height=26,
             corner_radius=AppTheme.RADIUS_BTN,
             fg_color=AppTheme.COLOR_DANGER_BG,
             hover_color="#FEE2E2",
@@ -975,8 +1012,8 @@ class SmartReceiptPOSView(ConfigNotifyMixin, ctk.CTkFrame):
             ("unit_price", "หน่วยละ (บาท)", 150, "e"),
             ("line_total", "จำนวนเงิน (บาท)", 170, "e"),
         ]
-        self.table = DataTable(table_card, columns=cols, height=8, show_inspector=False)
-        self.table.pack(side="top", fill="both", expand=True, padx=8, pady=(0, 8))
+        self.table = DataTable(table_card, columns=cols, height=3, show_inspector=False)
+        self.table.pack(side="top", fill="x", padx=8, pady=(0, 8))
 
         # ==================================================================
         # 2. DYNAMIC CLASSROOM BATCH PANEL (โหมดออกใบเสร็จทั้งห้อง & ปรับเฉพาะคน)
@@ -990,6 +1027,7 @@ class SmartReceiptPOSView(ConfigNotifyMixin, ctk.CTkFrame):
         # Initial data loading
         self.refresh_next_receipt_no()
         self.refresh_student_list()
+        self._refresh_fee_preset_buttons()
         self.on_change_curriculum(self.curricula[0])
         self._last_data_version = getattr(self.db, "data_version", -1)
 
@@ -1064,6 +1102,7 @@ class SmartReceiptPOSView(ConfigNotifyMixin, ctk.CTkFrame):
         self._refresh_export_folder_buttons()
         self.refresh_next_receipt_no()
         self.refresh_student_list()
+        self._refresh_fee_preset_buttons()
         curr = self.curriculum_var.get() if hasattr(self, "curriculum_var") else self.curricula[0]
         self.on_change_curriculum(curr)
         self._last_data_version = getattr(self.db, "data_version", -1)
@@ -1075,6 +1114,7 @@ class SmartReceiptPOSView(ConfigNotifyMixin, ctk.CTkFrame):
             return
         self.refresh_next_receipt_no()
         self.refresh_student_list()
+        self._refresh_fee_preset_buttons()
         curr = self.curriculum_var.get() if hasattr(self, "curriculum_var") else self.curricula[0]
         self.on_change_curriculum(curr)
         if self._batch_panel_built and self.active_mode == "batch":
@@ -2142,6 +2182,166 @@ class SmartReceiptPOSView(ConfigNotifyMixin, ctk.CTkFrame):
                 parent=self.winfo_toplevel(),
             )
 
+    def _refresh_fee_preset_buttons(self):
+        """Rebuilds the dynamic 1-click Fee Preset buttons from the database."""
+        if not hasattr(self, "preset_buttons_bar"):
+            return
+        for w in self.preset_buttons_bar.winfo_children():
+            w.destroy()
+        presets = self.db.get_fee_presets() if hasattr(self.db, "get_fee_presets") else []
+        self._loaded_fee_presets = presets
+        if not presets:
+            ctk.CTkLabel(
+                self.preset_buttons_bar,
+                text="ยังไม่มีชุดสำเร็จรูป — กด '✏️ เพิ่ม / แก้ไขชุดสำเร็จรูป' เพื่อสร้างได้ทันที",
+                font=(AppTheme.FONT_FAMILY, 11),
+                text_color=AppTheme.COLOR_TEXT_MUTED,
+            ).pack(side="left")
+            return
+        for p in presets:
+            pid = p["id"]
+            pname = str(p.get("preset_name", "ชุดสำเร็จรูป"))
+            tot = float(p.get("total_amount", 0.0) or 0.0)
+            btn_text = f"{pname} (฿{tot:,.0f})"
+            ctk.CTkButton(
+                self.preset_buttons_bar,
+                text=btn_text,
+                height=28,
+                corner_radius=AppTheme.RADIUS_BTN,
+                fg_color=AppTheme.COLOR_SECONDARY_BG,
+                hover_color=AppTheme.COLOR_SECONDARY_HOVER,
+                border_width=1,
+                border_color=AppTheme.COLOR_SECONDARY_BORDER,
+                text_color=AppTheme.COLOR_SECONDARY_TEXT,
+                font=(AppTheme.FONT_FAMILY, 11, "bold"),
+                command=lambda k=pid: self.load_fee_preset(k),
+            ).pack(side="left", padx=(0, 6))
+
+    def open_fee_preset_manager_modal(self):
+        """Opens the visual Fee Preset Manager dialog to create, edit, or delete 1-click presets."""
+        return open_fee_preset_manager_dialog(
+            self,
+            self.db,
+            self.session,
+            on_changed=self._refresh_fee_preset_buttons,
+        )
+
+    def save_current_cart_as_preset(self):
+        """Opens the Fee Preset Manager pre-filled with the current receipt cart items."""
+        if not self.cart_items:
+            messagebox.showwarning(
+                "ยังไม่มีรายการในตาราง",
+                "กรุณาเพิ่มรายการค่าธรรมเนียมลงในตารางส่วนที่ 3 ก่อน อย่างน้อย 1 รายการ\nแล้วกด '💾 บันทึกตารางเป็นชุดใหม่' อีกครั้งครับ",
+                parent=self.winfo_toplevel(),
+            )
+            return
+        return open_fee_preset_manager_dialog(
+            self,
+            self.db,
+            self.session,
+            on_changed=self._refresh_fee_preset_buttons,
+            initial_items=[dict(it) for it in self.cart_items],
+            initial_name="",
+        )
+
+    def add_credit_fees_from_registered_courses(self):
+        """Calculates per-credit theory/practice fees from the selected student's registered courses."""
+        code = self.entry_stu_code.get().strip() if hasattr(self, "entry_stu_code") else ""
+        if not code:
+            messagebox.showinfo(
+                "กรุณาเลือกนักศึกษาก่อน",
+                "เลือกนักศึกษาในส่วนที่ 1 ก่อน แล้วกดปุ่มนี้เพื่อดึงจำนวนหน่วยกิตจากรายวิชาที่ลงทะเบียนไว้มาคำนวณค่าหน่วยกิตอัตโนมัติครับ",
+                parent=self.winfo_toplevel(),
+            )
+            return
+        courses = self.db.get_student_registered_courses(code) if hasattr(self.db, "get_student_registered_courses") else []
+        if not courses:
+            messagebox.showinfo(
+                "ไม่พบรายวิชาลงทะเบียน",
+                f"นักศึกษารหัส {code} ยังไม่มีรายวิชาที่ลงทะเบียนในระบบ",
+                parent=self.winfo_toplevel(),
+            )
+            return
+
+        total_cr = sum(int(float(c.get("credits", 0) or 0)) for c in courses)
+        # Split credits proportionally by theory vs practice courses (or count theory/practice credits)
+        theory_cr = 0
+        practice_cr = 0
+        for c in courses:
+            th = int(float(c.get("theory_hours", 0) or 0))
+            pr = int(float(c.get("practice_hours", 0) or 0))
+            cr = int(float(c.get("credits", 0) or 0))
+            if cr <= 0:
+                continue
+            if pr > 0 and th == 0:
+                practice_cr += cr
+            elif th > 0 and pr == 0:
+                theory_cr += cr
+            else:
+                # Mixed theory+practice course: treat theory hours as theory credits, remainder as practice
+                t_part = min(cr, th)
+                p_part = max(0, cr - t_part)
+                theory_cr += t_part
+                practice_cr += p_part
+
+        # Look up per-credit rates from fee_catalog (default 50 theory / 100 practice for ปวส.)
+        all_fees = self.db.get_fee_catalog("ALL") or []
+        theory_rate = 50.0
+        practice_rate = 100.0
+        for f in all_fees:
+            fname = str(f.get("fee_name", ""))
+            if str(f.get("calc_type", "")).upper() == "PER_CREDIT":
+                if "ทฤษฎี" in fname and "ฤดูร้อน" not in fname:
+                    theory_rate = float(f.get("default_price", 50.0) or 50.0)
+                elif "ปฏิบัติ" in fname and "ฤดูร้อน" not in fname:
+                    practice_rate = float(f.get("default_price", 100.0) or 100.0)
+
+        added = 0
+        if theory_cr > 0:
+            self.cart_items.append(
+                {
+                    "fee_code": "SPVC-13",
+                    "curriculum_name": "หลักสูตรในระบบ-ปวส",
+                    "item_name": f"ค่าลงทะเบียนรายวิชาทฤษฎี ({theory_cr} นก. จาก {len(courses)} วิชา)",
+                    "quantity": float(theory_cr),
+                    "unit_price": theory_rate,
+                    "discount": 0.0,
+                    "line_total": round(theory_cr * theory_rate, 2),
+                }
+            )
+            added += 1
+        if practice_cr > 0:
+            self.cart_items.append(
+                {
+                    "fee_code": "SPVC-12",
+                    "curriculum_name": "หลักสูตรในระบบ-ปวส",
+                    "item_name": f"ค่าลงทะเบียนรายวิชาปฏิบัติ ({practice_cr} นก. จาก {len(courses)} วิชา)",
+                    "quantity": float(practice_cr),
+                    "unit_price": practice_rate,
+                    "discount": 0.0,
+                    "line_total": round(practice_cr * practice_rate, 2),
+                }
+            )
+            added += 1
+
+        if added > 0:
+            self.refresh_cart_ui()
+            try:
+                show_toast(
+                    self.winfo_toplevel(),
+                    "ดึงค่าหน่วยกิตจากรายวิชาแล้ว",
+                    f"ลงทะเบียน {len(courses)} วิชา รวม {total_cr} นก. (ท.{theory_cr} / ป.{practice_cr})",
+                    kind="success",
+                )
+            except Exception:
+                pass
+        else:
+            messagebox.showinfo(
+                "หน่วยกิตรวมเป็น 0",
+                f"รายวิชาของนักศึกษา {code} มีหน่วยกิตรวม 0 หน่วยกิต",
+                parent=self.winfo_toplevel(),
+            )
+
     def _render_fee_checklist(self):
         """Renders interactive multi-select checkboxes for Part 2 fee catalog picking."""
         if not hasattr(self, "fee_checklist_scroll"):
@@ -2162,15 +2362,26 @@ class SmartReceiptPOSView(ConfigNotifyMixin, ctk.CTkFrame):
                 continue
             visible_items.append(f)
 
+        # Dynamically size checklist height so 1-3 items never leave giant wasted space
         if not visible_items:
+            try:
+                self.fee_checklist_scroll.configure(height=48)
+            except Exception:
+                pass
             ctk.CTkLabel(
                 self.fee_checklist_scroll,
                 text="ไม่พบรายการค่าธรรมเนียมในหลักสูตรที่เลือก — สามารถพิมพ์เพิ่มรายการกำหนดเองด้านล่างได้",
                 font=(AppTheme.FONT_FAMILY, 12),
                 text_color=AppTheme.COLOR_TEXT_MUTED,
-            ).pack(pady=24)
+            ).pack(pady=12)
             self._update_checked_fees_summary()
             return
+
+        dyn_h = min(175, max(42, len(visible_items) * 38 + 6))
+        try:
+            self.fee_checklist_scroll.configure(height=dyn_h)
+        except Exception:
+            pass
 
         for idx, f in enumerate(visible_items):
             fkey = f"{f.get('fee_code', '')}::{f.get('fee_name', '')}"
@@ -2982,6 +3193,12 @@ class SmartReceiptPOSView(ConfigNotifyMixin, ctk.CTkFrame):
                 )
             )
         self.table.set_rows(rows)
+        try:
+            # Dynamically compact Part 3 table height so 0-3 items never leave giant blank space
+            dyn_rows = min(8, max(3, len(self.cart_items)))
+            self.table.tree.configure(height=dyn_rows)
+        except Exception:
+            pass
         self.lbl_net_total.configure(text=f"ยอดรวมสุทธิ: ฿{net_total:,.2f} บาท")
         self.lbl_baht_text.configure(text=f"ตัวอักษร: ({thai_baht_text(net_total)})")
         if hasattr(self, "lbl_cart_count"):
@@ -3333,12 +3550,19 @@ class SmartReceiptPOSView(ConfigNotifyMixin, ctk.CTkFrame):
             after_success=self.reset_pos_form,
         )
 
-    def load_fee_preset(self, preset_key: str):
+    def load_fee_preset(self, preset_key: Any):
         self.cart_items.clear()
-        if preset_key in ("VC1", "VC2"):
-            # Official SPVC Receipt Template matching EX 95b999ca-2a23-4412-bbee-a3b29b8aa4e6.jpeg
+        preset_title = str(preset_key)
+        db_preset = self.db.get_fee_preset(preset_key) if hasattr(self.db, "get_fee_preset") else None
+        if db_preset and db_preset.get("items"):
+            preset_title = str(db_preset.get("preset_name") or preset_key)
+            self.cart_items = [dict(it) for it in db_preset["items"]]
+        elif preset_key in ("VC1", "VC2"):
+            # Fallback if DB does not have seeded preset yet
+            preset_title = "ชุด ปวช. มาตรฐาน"
             self.cart_items = get_default_vc_fee_preset()
         elif preset_key == "HVC1":
+            preset_title = "ชุด ปวส. มาตรฐาน"
             self.cart_items = [
                 {
                     "fee_code": "MAINT",
@@ -3369,6 +3593,7 @@ class SmartReceiptPOSView(ConfigNotifyMixin, ctk.CTkFrame):
                 },
             ]
         elif preset_key == "WORKSHOP":
+            preset_title = "ชุดค่าวัสดุฝึก"
             self.cart_items = [
                 {
                     "fee_code": "MAT",
@@ -3386,7 +3611,7 @@ class SmartReceiptPOSView(ConfigNotifyMixin, ctk.CTkFrame):
         try:
             show_toast(
                 self.winfo_toplevel(),
-                "โหลดชุดค่าธรรมเนียมแล้ว",
+                f"โหลด '{preset_title}' แล้ว",
                 f"เพิ่ม {len(self.cart_items)} รายการ รวม ฿{net:,.2f} บาท",
                 kind="success",
             )

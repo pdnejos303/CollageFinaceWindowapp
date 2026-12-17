@@ -996,3 +996,551 @@ def _open_promote_students_dialog(
     modal.refresh_preview = _refresh_preview
     modal.confirm_action = _confirm_promote
     return modal
+
+
+def open_fee_preset_manager_dialog(
+    parent_view,
+    db: DatabaseManager,
+    session: UserSession,
+    on_changed: Optional[Callable[[], None]] = None,
+    initial_items: Optional[List[Dict[str, Any]]] = None,
+    initial_name: str = "",
+):
+    """
+    Visual Manager for Editable 1-Click Fee Presets (จัดการชุดรายการค่าธรรมเนียมสำเร็จรูป).
+    Allows creating, editing, and deleting presets that appear as 1-click buttons in POS & Batch views.
+    """
+    modal, close_modal = create_centered_modal(
+        parent_view,
+        "⚡ จัดการชุดรายการค่าธรรมเนียมสำเร็จรูป (Fee Presets)",
+        width=980,
+        height=660,
+    )
+
+    # Top Header Banner
+    hdr = ctk.CTkFrame(modal, fg_color="#0F172A", corner_radius=0, height=58)
+    hdr.pack(side="top", fill="x")
+    hdr.pack_propagate(False)
+    ctk.CTkLabel(
+        hdr,
+        text="⚡ จัดการชุดรายการค่าธรรมเนียมสำเร็จรูป (เพิ่ม / แก้ไข / ลบ ปุ่มคลิกเดียว)",
+        font=(AppTheme.FONT_FAMILY, 16, "bold"),
+        text_color="#FFFFFF",
+    ).pack(side="left", padx=18, pady=12)
+
+    ctk.CTkLabel(
+        hdr,
+        text="ชุดที่บันทึกไว้จะแสดงเป็นปุ่มลัดทันทีในหน้าออกใบเสร็จ",
+        font=(AppTheme.FONT_FAMILY, 12),
+        text_color="#94A3B8",
+    ).pack(side="right", padx=18)
+
+    # Bottom Footer
+    footer = ctk.CTkFrame(modal, fg_color="#FFFFFF", corner_radius=0, height=56, border_width=1, border_color=AppTheme.COLOR_BORDER)
+    footer.pack(side="bottom", fill="x")
+    footer.pack_propagate(False)
+
+    lbl_editor_total = ctk.CTkLabel(
+        footer,
+        text="รวมทั้งชุด: ฿0.00 (0 รายการ)",
+        font=(AppTheme.FONT_FAMILY, 14, "bold"),
+        text_color=AppTheme.COLOR_PRIMARY_BLUE,
+    )
+    lbl_editor_total.pack(side="left", padx=18)
+
+    btn_close = ctk.CTkButton(
+        footer,
+        text="ปิดหน้าต่าง",
+        width=110,
+        height=36,
+        corner_radius=AppTheme.RADIUS_BTN,
+        fg_color=AppTheme.COLOR_NEUTRAL_BTN,
+        hover_color=AppTheme.COLOR_NEUTRAL_BTN_HOVER,
+        text_color=AppTheme.COLOR_TEXT_SECONDARY,
+        font=(AppTheme.FONT_FAMILY, 13, "bold"),
+        command=close_modal,
+    )
+    btn_close.pack(side="right", padx=(6, 18), pady=10)
+
+    btn_save = ctk.CTkButton(
+        footer,
+        text="💾 บันทึกชุดสำเร็จรูป",
+        width=190,
+        height=36,
+        corner_radius=AppTheme.RADIUS_BTN,
+        fg_color=AppTheme.COLOR_PRIMARY_BLUE,
+        hover_color=AppTheme.COLOR_PRIMARY_BLUE_HOVER,
+        text_color="#FFFFFF",
+        font=(AppTheme.FONT_FAMILY, 13, "bold"),
+    )
+    btn_save.pack(side="right", padx=6, pady=10)
+
+    # Main Split Body
+    body = ctk.CTkFrame(modal, fg_color=AppTheme.COLOR_BG, corner_radius=0)
+    body.pack(fill="both", expand=True, padx=14, pady=12)
+    body.grid_columnconfigure(0, weight=0, minsize=300)
+    body.grid_columnconfigure(1, weight=1)
+    body.grid_rowconfigure(0, weight=1)
+
+    # Left Column: Saved Presets List
+    left_card = ctk.CTkFrame(
+        body,
+        fg_color=AppTheme.COLOR_SURFACE,
+        corner_radius=AppTheme.RADIUS,
+        border_width=1,
+        border_color=AppTheme.COLOR_BORDER,
+    )
+    left_card.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
+
+    l_top = ctk.CTkFrame(left_card, fg_color="transparent")
+    l_top.pack(fill="x", padx=12, pady=(10, 6))
+    ctk.CTkLabel(
+        l_top,
+        text="รายการชุดสำเร็จรูปทั้งหมด",
+        font=(AppTheme.FONT_FAMILY, 13, "bold"),
+        text_color=AppTheme.COLOR_TEXT,
+    ).pack(side="left")
+
+    btn_new_preset = ctk.CTkButton(
+        l_top,
+        text="➕ สร้างชุดใหม่",
+        width=105,
+        height=28,
+        corner_radius=AppTheme.RADIUS_BTN,
+        fg_color=AppTheme.COLOR_SUCCESS,
+        hover_color=AppTheme.COLOR_SUCCESS_HOVER,
+        text_color="#FFFFFF",
+        font=(AppTheme.FONT_FAMILY, 11, "bold"),
+    )
+    btn_new_preset.pack(side="right")
+
+    presets_scroll = ctk.CTkScrollableFrame(left_card, fg_color="#F8FAFC", corner_radius=0)
+    presets_scroll.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+
+    btn_delete_preset = ctk.CTkButton(
+        left_card,
+        text="🗑️ ลบชุดที่เลือกอยู่",
+        height=32,
+        corner_radius=AppTheme.RADIUS_BTN,
+        fg_color=AppTheme.COLOR_DANGER_BG,
+        hover_color="#FEE2E2",
+        text_color=AppTheme.COLOR_DANGER,
+        font=(AppTheme.FONT_FAMILY, 12, "bold"),
+    )
+    btn_delete_preset.pack(fill="x", padx=10, pady=(0, 10))
+
+    # Right Column: Preset Editor
+    right_card = ctk.CTkFrame(
+        body,
+        fg_color=AppTheme.COLOR_SURFACE,
+        corner_radius=AppTheme.RADIUS,
+        border_width=1,
+        border_color=AppTheme.COLOR_BORDER,
+    )
+    right_card.grid(row=0, column=1, sticky="nsew")
+
+    r_title = ctk.CTkFrame(right_card, fg_color="transparent")
+    r_title.pack(fill="x", padx=14, pady=(10, 6))
+    lbl_mode_badge = ctk.CTkLabel(
+        r_title,
+        text="✨ สร้างชุดรายการใหม่",
+        font=(AppTheme.FONT_FAMILY, 14, "bold"),
+        text_color=AppTheme.COLOR_ACCENT,
+    )
+    lbl_mode_badge.pack(side="left")
+
+    meta_grid = ctk.CTkFrame(right_card, fg_color="transparent")
+    meta_grid.pack(fill="x", padx=14, pady=(0, 8))
+    meta_grid.grid_columnconfigure(1, weight=2)
+    meta_grid.grid_columnconfigure(3, weight=1)
+
+    ctk.CTkLabel(meta_grid, text="ชื่อชุดสำเร็จรูป:", font=(AppTheme.FONT_FAMILY, 12, "bold"), text_color=AppTheme.COLOR_TEXT_SECONDARY).grid(row=0, column=0, sticky="w", padx=(0, 6), pady=3)
+    ent_preset_name = make_entry(meta_grid, height=32, font_size=12, bold=True, placeholder_text="เช่น ชุด ปวช.1 คอมพิวเตอร์ / ชุด ปวส. พิเศษ")
+    ent_preset_name.grid(row=0, column=1, sticky="ew", padx=(0, 10), pady=3)
+
+    curricula_opts = ["ทุกหลักสูตร"] + (db.get_options("CURRICULUM") or ["หลักสูตรในระบบ-ปวช", "หลักสูตรในระบบ-ปวส"])
+    preset_curr_var = ctk.StringVar(value=curricula_opts[0])
+    ctk.CTkLabel(meta_grid, text="กลุ่มหลักสูตร:", font=(AppTheme.FONT_FAMILY, 12, "bold"), text_color=AppTheme.COLOR_TEXT_SECONDARY).grid(row=0, column=2, sticky="w", padx=(0, 6), pady=3)
+    opt_preset_curr = make_dropdown(meta_grid, values=curricula_opts, variable=preset_curr_var, width=180, height=32, font_size=12, bold=False)
+    opt_preset_curr.grid(row=0, column=3, sticky="ew", pady=3)
+
+    ctk.CTkLabel(meta_grid, text="คำอธิบายสั้นๆ:", font=(AppTheme.FONT_FAMILY, 12, "bold"), text_color=AppTheme.COLOR_TEXT_SECONDARY).grid(row=1, column=0, sticky="w", padx=(0, 6), pady=3)
+    ent_preset_desc = make_entry(meta_grid, height=30, font_size=12, bold=False, placeholder_text="คำอธิบายเพิ่มเติม (ไม่บังคับ)")
+    ent_preset_desc.grid(row=1, column=1, columnspan=3, sticky="ew", pady=3)
+
+    # Quick Add Item Toolbar (Catalog picker + Custom input)
+    add_bar = ctk.CTkFrame(right_card, fg_color="#F8FAFC", corner_radius=AppTheme.RADIUS, border_width=1, border_color=AppTheme.COLOR_BORDER)
+    add_bar.pack(fill="x", padx=14, pady=(2, 8))
+
+    r_cat = ctk.CTkFrame(add_bar, fg_color="transparent")
+    r_cat.pack(fill="x", padx=10, pady=(8, 4))
+
+    all_catalog = db.get_fee_catalog("ALL") or []
+    cat_map: Dict[str, Dict[str, Any]] = {}
+    cat_labels: List[str] = []
+    for f in all_catalog:
+        lbl = f"{f['fee_name']} ({float(f['default_price']):,.2f} บ.)"
+        cat_map[lbl] = f
+        cat_labels.append(lbl)
+    if not cat_labels:
+        cat_labels = ["(ยังไม่มีรายการในคลัง)"]
+
+    pick_var = ctk.StringVar(value=cat_labels[0])
+    ctk.CTkLabel(r_cat, text="เลือกจากคลัง:", font=(AppTheme.FONT_FAMILY, 12, "bold"), text_color=AppTheme.COLOR_TEXT_SECONDARY).pack(side="left", padx=(0, 6))
+    opt_pick = make_dropdown(r_cat, values=cat_labels, variable=pick_var, width=320, height=30, font_size=12, bold=False)
+    opt_pick.pack(side="left", fill="x", expand=True, padx=(0, 6))
+
+    btn_add_from_cat = ctk.CTkButton(
+        r_cat,
+        text="+ เพิ่มจากคลัง",
+        width=110,
+        height=30,
+        corner_radius=AppTheme.RADIUS_BTN,
+        fg_color=AppTheme.COLOR_PRIMARY_BLUE,
+        hover_color=AppTheme.COLOR_PRIMARY_BLUE_HOVER,
+        text_color="#FFFFFF",
+        font=(AppTheme.FONT_FAMILY, 12, "bold"),
+    )
+    btn_add_from_cat.pack(side="left")
+
+    r_cust = ctk.CTkFrame(add_bar, fg_color="transparent")
+    r_cust.pack(fill="x", padx=10, pady=(2, 8))
+
+    ent_cust_name = make_entry(r_cust, height=30, font_size=12, bold=False, placeholder_text="หรือพิมพ์ชื่อรายการเอง...")
+    ent_cust_name.pack(side="left", fill="x", expand=True, padx=(0, 6))
+    ent_cust_qty = make_entry(r_cust, width=65, height=30, font_size=12, bold=True, placeholder_text="จำนวน")
+    ent_cust_qty.insert(0, "1")
+    ent_cust_qty.pack(side="left", padx=(0, 6))
+    ent_cust_price = make_entry(r_cust, width=95, height=30, font_size=12, bold=True, placeholder_text="ราคา (บ.)")
+    ent_cust_price.insert(0, "0.00")
+    ent_cust_price.pack(side="left", padx=(0, 6))
+
+    btn_add_cust = ctk.CTkButton(
+        r_cust,
+        text="+ เพิ่มกำหนดเอง",
+        width=110,
+        height=30,
+        corner_radius=AppTheme.RADIUS_BTN,
+        fg_color=AppTheme.COLOR_SECONDARY_BG,
+        hover_color=AppTheme.COLOR_SECONDARY_HOVER,
+        border_width=1,
+        border_color=AppTheme.COLOR_SECONDARY_BORDER,
+        text_color=AppTheme.COLOR_SECONDARY_TEXT,
+        font=(AppTheme.FONT_FAMILY, 12, "bold"),
+    )
+    btn_add_cust.pack(side="left")
+
+    # Items List Header
+    ihdr = ctk.CTkFrame(right_card, fg_color="#1E293B", corner_radius=0, height=28)
+    ihdr.pack(fill="x", padx=14)
+    ihdr.pack_propagate(False)
+    ctk.CTkLabel(ihdr, text="  รายการค่าธรรมเนียมในชุดนี้", font=(AppTheme.FONT_FAMILY, 11, "bold"), text_color="#F8FAFC", anchor="w").pack(side="left", fill="x", expand=True, padx=(6, 4))
+    ctk.CTkLabel(ihdr, text="จำนวน/นก.", width=72, font=(AppTheme.FONT_FAMILY, 11, "bold"), text_color="#F8FAFC", anchor="center").pack(side="left", padx=4)
+    ctk.CTkLabel(ihdr, text="ราคา/หน่วย", width=96, font=(AppTheme.FONT_FAMILY, 11, "bold"), text_color="#F8FAFC", anchor="center").pack(side="left", padx=4)
+    ctk.CTkLabel(ihdr, text="ลบ", width=44, font=(AppTheme.FONT_FAMILY, 11, "bold"), text_color="#F8FAFC", anchor="center").pack(side="left", padx=(4, 10))
+
+    items_scroll = ctk.CTkScrollableFrame(right_card, fg_color="#F8FAFC", corner_radius=0, border_width=1, border_color=AppTheme.COLOR_BORDER)
+    items_scroll.pack(fill="both", expand=True, padx=14, pady=(0, 10))
+
+    state: Dict[str, Any] = {
+        "selected_id": None,
+        "items": [],
+        "row_vars": [],
+    }
+
+    def _sync_state_from_row_vars():
+        for idx, (qv, pv) in enumerate(state["row_vars"]):
+            if idx >= len(state["items"]):
+                break
+            try:
+                q_val = float((qv.get() or "0").replace(",", "").strip())
+            except ValueError:
+                q_val = 0.0
+            try:
+                p_val = max(0.0, float((pv.get() or "0").replace(",", "").strip()))
+            except ValueError:
+                p_val = float(state["items"][idx].get("unit_price", 0.0) or 0.0)
+            state["items"][idx]["quantity"] = q_val
+            state["items"][idx]["unit_price"] = p_val
+            eff = q_val if q_val > 0 else 1.0
+            state["items"][idx]["line_total"] = round(eff * p_val, 2)
+
+    def _update_total_label():
+        _sync_state_from_row_vars()
+        tot = sum(float(i.get("line_total", 0.0) or 0.0) for i in state["items"])
+        lbl_editor_total.configure(text=f"รวมทั้งชุด: ฿{tot:,.2f} บาท ({len(state['items'])} รายการ)")
+
+    def _render_items():
+        for w in items_scroll.winfo_children():
+            w.destroy()
+        state["row_vars"] = []
+        if not state["items"]:
+            ctk.CTkLabel(
+                items_scroll,
+                text="ยังไม่มีรายการในชุดนี้ — เลือกจากคลังหรือพิมพ์เพิ่มด้านบนได้เลย",
+                font=(AppTheme.FONT_FAMILY, 12),
+                text_color=AppTheme.COLOR_TEXT_MUTED,
+            ).pack(pady=30)
+            _update_total_label()
+            return
+
+        for idx, it in enumerate(state["items"]):
+            bg = "#FFFFFF" if idx % 2 == 0 else "#F1F5F9"
+            row = ctk.CTkFrame(items_scroll, fg_color=bg, corner_radius=0, height=34)
+            row.pack(fill="x", pady=1, padx=2)
+            row.pack_propagate(False)
+
+            ctk.CTkLabel(
+                row,
+                text=f" {idx + 1}. {it.get('item_name', '')}",
+                font=(AppTheme.FONT_FAMILY, 12, "bold"),
+                text_color=AppTheme.COLOR_TEXT,
+                anchor="w",
+            ).pack(side="left", fill="x", expand=True, padx=(6, 4))
+
+            q_init = float(it.get("quantity", 0.0) or 0.0)
+            qv = ctk.StringVar(value=f"{q_init:g}" if q_init > 0 else "1")
+            pv = ctk.StringVar(value=f"{float(it.get('unit_price', 0.0) or 0.0):.2f}")
+            state["row_vars"].append((qv, pv))
+
+            eq = ctk.CTkEntry(row, textvariable=qv, width=64, height=26, corner_radius=AppTheme.RADIUS_INPUT, border_width=1, border_color=AppTheme.COLOR_INPUT_BORDER, fg_color="#FFFFFF", font=(AppTheme.FONT_FAMILY, 12, "bold"), justify="center")
+            eq.pack(side="left", padx=4)
+            eq.bind("<KeyRelease>", lambda _e: _update_total_label())
+
+            ep = ctk.CTkEntry(row, textvariable=pv, width=90, height=26, corner_radius=AppTheme.RADIUS_INPUT, border_width=1, border_color=AppTheme.COLOR_INPUT_BORDER, fg_color="#FFFFFF", font=(AppTheme.FONT_FAMILY, 12, "bold"), justify="right")
+            ep.pack(side="left", padx=4)
+            ep.bind("<KeyRelease>", lambda _e: _update_total_label())
+
+            def _remove_at(i=idx):
+                _sync_state_from_row_vars()
+                if 0 <= i < len(state["items"]):
+                    state["items"].pop(i)
+                    _render_items()
+
+            ctk.CTkButton(
+                row,
+                text="✕",
+                width=34,
+                height=24,
+                corner_radius=AppTheme.RADIUS_BTN,
+                fg_color=AppTheme.COLOR_DANGER_BG,
+                hover_color="#FEE2E2",
+                text_color=AppTheme.COLOR_DANGER,
+                font=(AppTheme.FONT_FAMILY, 11, "bold"),
+                command=_remove_at,
+            ).pack(side="left", padx=(4, 6))
+
+        _update_total_label()
+
+    def _start_new(prefill_items: Optional[List[Dict[str, Any]]] = None, prefill_name: str = ""):
+        state["selected_id"] = None
+        state["items"] = [dict(it) for it in (prefill_items or [])]
+        lbl_mode_badge.configure(text="✨ สร้างชุดรายการสำเร็จรูปใหม่")
+        ent_preset_name.delete(0, "end")
+        if prefill_name:
+            ent_preset_name.insert(0, prefill_name)
+        ent_preset_desc.delete(0, "end")
+        preset_curr_var.set(curricula_opts[0])
+        btn_delete_preset.configure(state="disabled")
+        _render_items()
+        _refresh_preset_list()
+
+    def _load_preset_into_editor(preset: Dict[str, Any]):
+        state["selected_id"] = int(preset["id"])
+        state["items"] = [dict(it) for it in preset.get("items", [])]
+        lbl_mode_badge.configure(text=f"✏️ กำลังแก้ไข: {preset['preset_name']}")
+        ent_preset_name.delete(0, "end")
+        ent_preset_name.insert(0, str(preset.get("preset_name", "")))
+        ent_preset_desc.delete(0, "end")
+        ent_preset_desc.insert(0, str(preset.get("description", "")))
+        cval = str(preset.get("curriculum_name") or "ทุกหลักสูตร")
+        preset_curr_var.set(cval if cval in curricula_opts else curricula_opts[0])
+        btn_delete_preset.configure(state="normal")
+        _render_items()
+        _refresh_preset_list()
+
+    def _refresh_preset_list():
+        for w in presets_scroll.winfo_children():
+            w.destroy()
+        presets = db.get_fee_presets() if hasattr(db, "get_fee_presets") else []
+        if not presets:
+            ctk.CTkLabel(
+                presets_scroll,
+                text="ยังไม่มีชุดรายการสำเร็จรูป\nกด '➕ สร้างชุดใหม่' เพื่อเริ่มต้น",
+                font=(AppTheme.FONT_FAMILY, 12),
+                text_color=AppTheme.COLOR_TEXT_MUTED,
+            ).pack(pady=24)
+            return
+        for p in presets:
+            is_sel = state["selected_id"] == int(p["id"])
+            card_bg = "#DBEAFE" if is_sel else "#FFFFFF"
+            card_bd = AppTheme.COLOR_PRIMARY_BLUE if is_sel else AppTheme.COLOR_BORDER
+            card = ctk.CTkFrame(
+                presets_scroll,
+                fg_color=card_bg,
+                corner_radius=AppTheme.RADIUS,
+                border_width=2 if is_sel else 1,
+                border_color=card_bd,
+            )
+            card.pack(fill="x", pady=4, padx=4)
+
+            btn_sel = ctk.CTkButton(
+                card,
+                text=f"⚡ {p['preset_name']}\n{p['item_count']} รายการ • ฿{float(p['total_amount']):,.2f}",
+                anchor="w",
+                height=52,
+                corner_radius=0,
+                fg_color="transparent",
+                hover_color="#EFF6FF",
+                text_color=AppTheme.COLOR_ACCENT if is_sel else AppTheme.COLOR_TEXT,
+                font=(AppTheme.FONT_FAMILY, 12, "bold"),
+                command=lambda pr=p: _load_preset_into_editor(pr),
+            )
+            btn_sel.pack(fill="x", padx=6, pady=4)
+
+    def _add_from_catalog():
+        _sync_state_from_row_vars()
+        f = cat_map.get(pick_var.get())
+        if not f:
+            return
+        cred = float(f.get("default_credits", 0.0) or 0.0)
+        ctype = str(f.get("calc_type", "FIXED")).upper()
+        q_val = cred if (ctype == "PER_CREDIT" and cred > 0) else 0.0
+        p_val = float(f.get("default_price", 0.0) or 0.0)
+        state["items"].append(
+            {
+                "fee_code": str(f.get("fee_code") or "CUSTOM"),
+                "curriculum_name": str(f.get("curriculum_name") or ""),
+                "item_name": str(f.get("fee_name") or ""),
+                "quantity": q_val,
+                "unit_price": p_val,
+                "line_total": round((q_val if q_val > 0 else 1.0) * p_val, 2),
+            }
+        )
+        _render_items()
+
+    def _add_custom():
+        _sync_state_from_row_vars()
+        iname = ent_cust_name.get().strip()
+        if not iname:
+            highlight_missing_field(ent_cust_name, "กรุณาระบุชื่อรายการค่าธรรมเนียม", show_toast_msg=True)
+            return
+        try:
+            q_val = float((ent_cust_qty.get() or "1").replace(",", "").strip())
+            p_val = max(0.0, float((ent_cust_price.get() or "0").replace(",", "").strip()))
+        except ValueError:
+            highlight_missing_field(ent_cust_price, "กรุณาระบุจำนวนและราคาเป็นตัวเลข", show_toast_msg=True)
+            return
+        state["items"].append(
+            {
+                "fee_code": "CUSTOM",
+                "curriculum_name": preset_curr_var.get(),
+                "item_name": iname,
+                "quantity": q_val if q_val > 1 else 0.0,
+                "unit_price": p_val,
+                "line_total": round((q_val if q_val > 0 else 1.0) * p_val, 2),
+            }
+        )
+        ent_cust_name.delete(0, "end")
+        ent_cust_qty.delete(0, "end")
+        ent_cust_qty.insert(0, "1")
+        ent_cust_price.delete(0, "end")
+        ent_cust_price.insert(0, "0.00")
+        _render_items()
+
+    def _save_preset():
+        _sync_state_from_row_vars()
+        pname = ent_preset_name.get().strip()
+        if not pname:
+            highlight_missing_field(ent_preset_name, "กรุณาตั้งชื่อชุดรายการสำเร็จรูป", show_toast_msg=True)
+            return
+        if not state["items"]:
+            messagebox.showwarning("ยังไม่มีรายการ", "กรุณาเพิ่มรายการค่าธรรมเนียมอย่างน้อย 1 รายการก่อนบันทึก", parent=modal)
+            return
+        # Normalize qty=1 fixed items back to 0.0 or keep >1 so display matches POS convention
+        normalized_items = []
+        for it in state["items"]:
+            q = float(it.get("quantity", 0.0) or 0.0)
+            p = float(it.get("unit_price", 0.0) or 0.0)
+            normalized_items.append(
+                {
+                    "fee_code": it.get("fee_code", "CUSTOM"),
+                    "curriculum_name": it.get("curriculum_name", preset_curr_var.get()),
+                    "item_name": it.get("item_name", ""),
+                    "quantity": q if q > 1 else 0.0,
+                    "unit_price": p,
+                }
+            )
+        try:
+            saved_id = db.save_fee_preset(
+                preset_name=pname,
+                items=normalized_items,
+                preset_id=state["selected_id"],
+                description=ent_preset_desc.get().strip(),
+                curriculum_name=preset_curr_var.get(),
+                actor=getattr(session, "username", "admin"),
+                role=getattr(session, "role", "ADMIN"),
+            )
+            saved_preset = db.get_fee_preset(saved_id)
+            if saved_preset:
+                _load_preset_into_editor(saved_preset)
+            else:
+                _refresh_preset_list()
+            if on_changed is not None:
+                on_changed()
+            _call_show_toast(
+                modal,
+                "บันทึกชุดสำเร็จรูปแล้ว",
+                f"ชุด '{pname}' ({len(normalized_items)} รายการ) พร้อมใช้งานทันที",
+                kind="success",
+            )
+        except Exception as exc:
+            messagebox.showerror("บันทึกไม่สำเร็จ", str(exc), parent=modal)
+
+    def _delete_preset():
+        if not state["selected_id"]:
+            return
+        pname = ent_preset_name.get().strip() or "ชุดนี้"
+        if not messagebox.askyesno("ยืนยันการลบชุดสำเร็จรูป", f"ต้องการลบชุดรายการสำเร็จรูป '{pname}' ใช่หรือไม่?", parent=modal):
+            return
+        try:
+            db.delete_fee_preset(
+                state["selected_id"],
+                actor=getattr(session, "username", "admin"),
+                role=getattr(session, "role", "ADMIN"),
+            )
+            if on_changed is not None:
+                on_changed()
+            presets_left = db.get_fee_presets()
+            if presets_left:
+                _load_preset_into_editor(presets_left[0])
+            else:
+                _start_new()
+            _call_show_toast(modal, "ลบชุดสำเร็จรูปแล้ว", f"ลบชุด '{pname}' เรียบร้อย", kind="info")
+        except Exception as exc:
+            messagebox.showerror("ลบไม่สำเร็จ", str(exc), parent=modal)
+
+    btn_new_preset.configure(command=lambda: _start_new())
+    btn_add_from_cat.configure(command=_add_from_catalog)
+    btn_add_cust.configure(command=_add_custom)
+    btn_save.configure(command=_save_preset)
+    btn_delete_preset.configure(command=_delete_preset)
+
+    if initial_items is not None:
+        _start_new(prefill_items=initial_items, prefill_name=initial_name)
+    else:
+        existing_presets = db.get_fee_presets() if hasattr(db, "get_fee_presets") else []
+        if existing_presets:
+            _load_preset_into_editor(existing_presets[0])
+        else:
+            _start_new()
+
+    modal.ent_preset_name = ent_preset_name
+    modal.ent_cust_name = ent_cust_name
+    modal.ent_cust_price = ent_cust_price
+    modal.save_preset_action = _save_preset
+    modal.add_custom_action = _add_custom
+    modal.delete_preset_action = _delete_preset
+    modal.start_new_action = _start_new
+    modal.state = state
+    return modal

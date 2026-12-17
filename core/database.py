@@ -422,6 +422,30 @@ class DatabaseManager:
                     FOREIGN KEY(set_id) REFERENCES course_sets(id) ON DELETE CASCADE
                 );
 
+                CREATE TABLE IF NOT EXISTS fee_presets (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    preset_code TEXT UNIQUE NOT NULL,
+                    preset_name TEXT NOT NULL,
+                    description TEXT NOT NULL DEFAULT '',
+                    curriculum_name TEXT NOT NULL DEFAULT 'ทุกหลักสูตร',
+                    sort_order INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL DEFAULT ''
+                );
+
+                CREATE TABLE IF NOT EXISTS fee_preset_items (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    preset_id INTEGER NOT NULL,
+                    line_no INTEGER NOT NULL DEFAULT 1,
+                    fee_code TEXT NOT NULL DEFAULT 'CUSTOM',
+                    curriculum_name TEXT NOT NULL DEFAULT '',
+                    item_name TEXT NOT NULL,
+                    quantity REAL NOT NULL DEFAULT 0.0,
+                    unit_price REAL NOT NULL DEFAULT 0.0,
+                    FOREIGN KEY(preset_id) REFERENCES fee_presets(id) ON DELETE CASCADE
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_fee_preset_items_preset ON fee_preset_items(preset_id, line_no);
+
                 CREATE INDEX IF NOT EXISTS idx_master_options_cat ON master_options(category, sort_order);
                 CREATE INDEX IF NOT EXISTS idx_students_code_name ON students(student_code, full_name, class_group, status);
                 CREATE INDEX IF NOT EXISTS idx_students_dept_level ON students(education_level, faculty, major);
@@ -1024,6 +1048,66 @@ class DatabaseManager:
                             VALUES (?, ?, ?, ?, ?, ?, ?)
                             """,
                             [(sid, idx, it[0], it[1], it[2], it[3], it[4]) for idx, it in enumerate(s_items, start=1)],
+                        )
+
+            # Seed editable 1-click Fee Presets (ชุดรายการค่าธรรมเนียมสำเร็จรูป) if empty
+            preset_cnt = conn.execute("SELECT COUNT(*) as c FROM fee_presets").fetchone()["c"]
+            if preset_cnt == 0:
+                now_ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                default_presets = [
+                    (
+                        "VC1",
+                        "ชุด ปวช. มาตรฐาน",
+                        "ค่าธรรมเนียมพื้นฐานระดับ ปวช. (เรียนฟรี 15 ปี เก็บเฉพาะค่าสนับสนุน)",
+                        "หลักสูตรในระบบ-ปวช",
+                        1,
+                        [
+                            ("SPVC-06", "หลักสูตรในระบบ-ปวช", "ค่ารักษาสภาพแวดล้อม", 0.0, 330.0),
+                            ("SPVC-07", "หลักสูตรในระบบ-ปวช", "ค่าใช้บริการอินเตอร์เน็ต", 0.0, 300.0),
+                            ("SPVC-08", "หลักสูตรในระบบ-ปวช", "ค่าจ้างครูหรือผู้ที่มีความเชี่ยวชาญในสาขาเฉพาะ", 0.0, 500.0),
+                        ],
+                    ),
+                    (
+                        "HVC1",
+                        "ชุด ปวส. มาตรฐาน",
+                        "ค่าบำรุงการศึกษาและค่าสนับสนุนพื้นฐานระดับ ปวส. (เพิ่มหน่วยกิตได้ภายหลัง)",
+                        "หลักสูตรในระบบ-ปวส",
+                        2,
+                        [
+                            ("MAINT", "หลักสูตรในระบบ-ปวส", "ค่าบำรุงการศึกษา", 0.0, 650.0),
+                            ("NET_HVC", "หลักสูตรในระบบ-ปวส", "ค่าบริการอินเตอร์เน็ตและเทคโนโลยี", 0.0, 400.0),
+                            ("SPEC_TCH", "หลักสูตรในระบบ-ปวส", "ค่าจ้างครูผู้เชี่ยวชาญเฉพาะทาง", 0.0, 500.0),
+                        ],
+                    ),
+                    (
+                        "WORKSHOP",
+                        "ชุดค่าวัสดุฝึก",
+                        "ค่าวัสดุฝึกสำเร็จรูปและอุปกรณ์ภาคปฏิบัติ",
+                        "ค่าวัสดุฝึกสำเร็จรูป",
+                        3,
+                        [
+                            ("MAT", "ค่าวัสดุฝึกสำเร็จรูป", "ค่าวัสดุฝึกสำเร็จรูปและอุปกรณ์ภาคปฏิบัติ", 1.0, 600.0),
+                        ],
+                    ),
+                ]
+                for p_code, p_name, p_desc, p_curr, p_ord, p_items in default_presets:
+                    cur_p = conn.execute(
+                        """
+                        INSERT OR IGNORE INTO fee_presets
+                        (preset_code, preset_name, description, curriculum_name, sort_order, created_at)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        (p_code, p_name, p_desc, p_curr, p_ord, now_ts),
+                    )
+                    if cur_p.lastrowid:
+                        pid = int(cur_p.lastrowid)
+                        conn.executemany(
+                            """
+                            INSERT INTO fee_preset_items
+                            (preset_id, line_no, fee_code, curriculum_name, item_name, quantity, unit_price)
+                            VALUES (?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            [(pid, idx, it[0], it[1], it[2], it[3], it[4]) for idx, it in enumerate(p_items, start=1)],
                         )
             conn.commit()
 
@@ -4508,4 +4592,191 @@ class DatabaseManager:
             conn.commit()
         self.data_version += 1
         self.log_audit(actor, role, "COURSE_REGISTER", code, f"Registered {len(courses_list)} courses ({total_credits} credits) for {code}")
+        return True
+
+    # ------------------------------------------------------------------
+    # Editable 1-Click Fee Presets (ชุดรายการค่าธรรมเนียมสำเร็จรูป)
+    # ------------------------------------------------------------------
+    def _hydrate_fee_preset_row(self, conn: sqlite3.Connection, row: sqlite3.Row) -> Dict[str, Any]:
+        preset = dict(row)
+        raw_items = conn.execute(
+            "SELECT * FROM fee_preset_items WHERE preset_id = ? ORDER BY line_no ASC, id ASC",
+            (int(preset["id"]),),
+        ).fetchall()
+        items: List[Dict[str, Any]] = []
+        total_amount = 0.0
+        for it in raw_items:
+            d = dict(it)
+            qty = float(d.get("quantity", 0.0) or 0.0)
+            unit_price = float(d.get("unit_price", 0.0) or 0.0)
+            eff_q = qty if qty > 0 else 1.0
+            line_total = round(eff_q * unit_price, 2)
+            total_amount += line_total
+            items.append(
+                {
+                    "fee_code": str(d.get("fee_code") or "CUSTOM"),
+                    "curriculum_name": str(d.get("curriculum_name") or preset.get("curriculum_name") or ""),
+                    "item_name": str(d.get("item_name") or ""),
+                    "quantity": qty,
+                    "unit_price": unit_price,
+                    "discount": 0.0,
+                    "line_total": line_total,
+                }
+            )
+        preset["items"] = items
+        preset["item_count"] = len(items)
+        preset["total_amount"] = round(total_amount, 2)
+        return preset
+
+    def get_fee_presets(self) -> List[Dict[str, Any]]:
+        """Returns all saved 1-click fee presets with their line items and computed totals."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM fee_presets ORDER BY sort_order ASC, id ASC"
+            ).fetchall()
+            return [self._hydrate_fee_preset_row(conn, r) for r in rows]
+
+    def get_fee_preset(self, key_or_id: Any) -> Optional[Dict[str, Any]]:
+        """Looks up a fee preset by numeric id, preset_code, or exact preset_name."""
+        if key_or_id is None:
+            return None
+        with self._connect() as conn:
+            row = None
+            if isinstance(key_or_id, int) or (isinstance(key_or_id, str) and key_or_id.strip().isdigit()):
+                row = conn.execute("SELECT * FROM fee_presets WHERE id = ?", (int(key_or_id),)).fetchone()
+            if row is None:
+                key_s = str(key_or_id).strip()
+                if key_s == "VC2":
+                    key_s = "VC1"
+                row = conn.execute(
+                    "SELECT * FROM fee_presets WHERE preset_code = ? OR preset_name = ? LIMIT 1",
+                    (key_s, key_s),
+                ).fetchone()
+            if not row:
+                return None
+            return self._hydrate_fee_preset_row(conn, row)
+
+    def save_fee_preset(
+        self,
+        preset_name: str,
+        items: List[Dict[str, Any]],
+        preset_id: Optional[int] = None,
+        preset_code: str = "",
+        description: str = "",
+        curriculum_name: str = "ทุกหลักสูตร",
+        actor: str = "admin",
+        role: str = "ADMIN",
+    ) -> int:
+        """Creates or updates a reusable 1-click fee preset with its list of fee items."""
+        if not (SecurityManager.has_permission(role, "students.pay") or SecurityManager.has_permission(role, "settings.manage")):
+            raise PermissionError("สิทธิ์ผู้ใช้งานของคุณไม่สามารถจัดการชุดรายการค่าธรรมเนียมสำเร็จรูปได้")
+        clean_name = (preset_name or "").strip()
+        if not clean_name:
+            raise ValueError("กรุณาระบุชื่อชุดรายการสำเร็จรูป")
+        clean_items: List[Dict[str, Any]] = []
+        for it in (items or []):
+            iname = str(it.get("item_name") or it.get("fee_name") or "").strip()
+            if not iname:
+                continue
+            qty = float(it.get("quantity", 0.0) or 0.0)
+            price = max(0.0, float(it.get("unit_price", it.get("default_price", 0.0)) or 0.0))
+            clean_items.append(
+                {
+                    "fee_code": str(it.get("fee_code") or "CUSTOM").strip() or "CUSTOM",
+                    "curriculum_name": str(it.get("curriculum_name") or curriculum_name or "").strip(),
+                    "item_name": iname,
+                    "quantity": qty,
+                    "unit_price": price,
+                }
+            )
+        if not clean_items:
+            raise ValueError("กรุณาเลือกหรือเพิ่มรายการค่าธรรมเนียมอย่างน้อย 1 รายการในชุดนี้")
+
+        now_ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with self._connect() as conn:
+            target_id = int(preset_id) if preset_id else None
+            if target_id:
+                existing = conn.execute("SELECT id, preset_code FROM fee_presets WHERE id = ?", (target_id,)).fetchone()
+                if not existing:
+                    target_id = None
+            if target_id:
+                conn.execute(
+                    """
+                    UPDATE fee_presets
+                    SET preset_name = ?, description = ?, curriculum_name = ?
+                    WHERE id = ?
+                    """,
+                    (clean_name, (description or "").strip(), (curriculum_name or "ทุกหลักสูตร").strip(), target_id),
+                )
+                conn.execute("DELETE FROM fee_preset_items WHERE preset_id = ?", (target_id,))
+            else:
+                code_base = (preset_code or "").strip().upper()
+                if not code_base:
+                    code_base = f"PRESET_{datetime.datetime.now().strftime('%Y%m%d%H%M%S')}"
+                candidate_code = code_base
+                suffix = 1
+                while conn.execute("SELECT 1 FROM fee_presets WHERE preset_code = ?", (candidate_code,)).fetchone():
+                    suffix += 1
+                    candidate_code = f"{code_base}_{suffix}"
+                max_ord_row = conn.execute("SELECT COALESCE(MAX(sort_order), 0) as m FROM fee_presets").fetchone()
+                next_ord = int(max_ord_row["m"] or 0) + 1
+                cur = conn.execute(
+                    """
+                    INSERT INTO fee_presets
+                    (preset_code, preset_name, description, curriculum_name, sort_order, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        candidate_code,
+                        clean_name,
+                        (description or "").strip(),
+                        (curriculum_name or "ทุกหลักสูตร").strip(),
+                        next_ord,
+                        now_ts,
+                    ),
+                )
+                target_id = int(cur.lastrowid)
+
+            conn.executemany(
+                """
+                INSERT INTO fee_preset_items
+                (preset_id, line_no, fee_code, curriculum_name, item_name, quantity, unit_price)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        target_id,
+                        idx,
+                        it["fee_code"],
+                        it["curriculum_name"],
+                        it["item_name"],
+                        it["quantity"],
+                        it["unit_price"],
+                    )
+                    for idx, it in enumerate(clean_items, start=1)
+                ],
+            )
+            conn.commit()
+        self.data_version += 1
+        self.log_audit(actor, role, "FEE_PRESET_SAVE", clean_name, f"Saved fee preset '{clean_name}' ({len(clean_items)} items)")
+        return target_id
+
+    def delete_fee_preset(
+        self,
+        preset_id: int,
+        actor: str = "admin",
+        role: str = "ADMIN",
+    ) -> bool:
+        if not (SecurityManager.has_permission(role, "students.pay") or SecurityManager.has_permission(role, "settings.manage")):
+            raise PermissionError("สิทธิ์ผู้ใช้งานของคุณไม่สามารถลบชุดรายการค่าธรรมเนียมสำเร็จรูปได้")
+        with self._connect() as conn:
+            row = conn.execute("SELECT preset_name FROM fee_presets WHERE id = ?", (int(preset_id),)).fetchone()
+            if not row:
+                return False
+            pname = str(row["preset_name"])
+            conn.execute("DELETE FROM fee_preset_items WHERE preset_id = ?", (int(preset_id),))
+            conn.execute("DELETE FROM fee_presets WHERE id = ?", (int(preset_id),))
+            conn.commit()
+        self.data_version += 1
+        self.log_audit(actor, role, "FEE_PRESET_DELETE", pname, f"Deleted fee preset '{pname}'")
         return True

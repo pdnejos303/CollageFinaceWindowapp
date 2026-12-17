@@ -62,6 +62,7 @@ from ui.view_helpers import (
     get_default_vc_fee_preset,
     make_dropdown,
     make_entry,
+    open_fee_preset_manager_dialog,
 )
 
 
@@ -918,8 +919,22 @@ class SettingsAndBackupView(ConfigNotifyMixin, ctk.CTkFrame):
             bold=False,
             placeholder_text="🔍 ค้นหารหัส หรือ ชื่อรายการค่าธรรมเนียม...",
         )
-        self.ent_fee_search.pack(side="left", fill="x", expand=True, padx=(0, 14))
+        self.ent_fee_search.pack(side="left", fill="x", expand=True, padx=(0, 10))
         self.ent_fee_search.bind("<KeyRelease>", self._schedule_fee_search)
+
+        self.btn_open_fee_presets = ctk.CTkButton(
+            top_bar,
+            text="⚡ จัดการชุดสำเร็จรูป (Presets)",
+            width=205,
+            height=36,
+            corner_radius=AppTheme.RADIUS_BTN,
+            fg_color=AppTheme.COLOR_PRIMARY_BLUE,
+            hover_color=AppTheme.COLOR_PRIMARY_BLUE_HOVER,
+            text_color="#FFFFFF",
+            font=(AppTheme.FONT_FAMILY, 12, "bold"),
+            command=self.open_fee_preset_manager,
+        )
+        self.btn_open_fee_presets.pack(side="left", padx=(0, 10))
 
         self.lbl_fee_count = ctk.CTkLabel(
             top_bar,
@@ -1059,6 +1074,15 @@ class SettingsAndBackupView(ConfigNotifyMixin, ctk.CTkFrame):
         ).pack(side="left")
 
         self.refresh_fee_table()
+
+    def open_fee_preset_manager(self):
+        """Opens the editable 1-click Fee Preset manager directly from Settings -> Fee Catalog."""
+        return open_fee_preset_manager_dialog(
+            self,
+            self.db,
+            self.session,
+            on_changed=self._notify_config_updated,
+        )
 
     def _schedule_fee_search(self, _event=None):
         if self._fee_search_job is not None:

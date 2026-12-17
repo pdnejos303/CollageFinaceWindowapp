@@ -31,7 +31,7 @@ from ui.components import (
 )
 from ui.notifications import highlight_missing_field
 from ui.theme import AppTheme
-from ui.view_helpers import TEMPLATE_STYLE_OPTIONS
+from ui.view_helpers import TEMPLATE_STYLE_OPTIONS, open_fee_preset_manager_dialog
 
 try:
     import openpyxl
@@ -553,6 +553,43 @@ class BatchClassReceiptView(ctk.CTkFrame):
             command=self.load_preset_curriculum_fees,
         ).pack(side="left")
 
+        # Row 1.5: Editable 1-Click Saved Fee Presets Bar
+        preset_row = ctk.CTkFrame(
+            p_bottom,
+            fg_color="#F8FAFC",
+            corner_radius=AppTheme.RADIUS_CARD,
+            border_width=1,
+            border_color=AppTheme.COLOR_BORDER,
+        )
+        preset_row.pack(fill="x", padx=16, pady=(0, 6))
+
+        pr_in = ctk.CTkFrame(preset_row, fg_color="transparent")
+        pr_in.pack(fill="x", padx=8, pady=5)
+
+        ctk.CTkLabel(
+            pr_in,
+            text="⚡ ชุดสำเร็จรูป:",
+            font=(AppTheme.FONT_FAMILY, 11, "bold"),
+            text_color=AppTheme.COLOR_ACCENT,
+        ).pack(side="left", padx=(0, 6))
+
+        self.batch_preset_buttons_bar = ctk.CTkFrame(pr_in, fg_color="transparent")
+        self.batch_preset_buttons_bar.pack(side="left", fill="x", expand=True)
+
+        self.btn_batch_manage_presets = ctk.CTkButton(
+            pr_in,
+            text="✏️ เพิ่ม/แก้ไขชุด",
+            width=112,
+            height=26,
+            corner_radius=AppTheme.RADIUS_BTN,
+            fg_color=AppTheme.COLOR_PRIMARY_BLUE,
+            hover_color=AppTheme.COLOR_PRIMARY_BLUE_HOVER,
+            text_color="#FFFFFF",
+            font=(AppTheme.FONT_FAMILY, 11, "bold"),
+            command=self.open_fee_preset_manager_modal,
+        )
+        self.btn_batch_manage_presets.pack(side="right")
+
         # Row 2: Fee Item Selector, Price, Qty, and Add Button
         f_line2 = ctk.CTkFrame(p_bottom, fg_color="transparent")
         f_line2.pack(fill="x", padx=16, pady=(0, 8))
@@ -624,10 +661,50 @@ class BatchClassReceiptView(ctk.CTkFrame):
 
         # Initialize fee catalog dropdown and any pre-loaded cart
         self.on_change_curriculum(self.curriculum_var.get())
+        self._refresh_batch_fee_preset_buttons()
         self._last_data_version = getattr(self.db, "data_version", -1)
         if initial_cart:
             self.classroom_fees = list(initial_cart)
             self.refresh_fee_table()
+
+    def _refresh_batch_fee_preset_buttons(self):
+        if not hasattr(self, "batch_preset_buttons_bar"):
+            return
+        for w in self.batch_preset_buttons_bar.winfo_children():
+            w.destroy()
+        presets = self.db.get_fee_presets() if hasattr(self.db, "get_fee_presets") else []
+        for p in presets[:4]:
+            pid = p["id"]
+            pname = str(p.get("preset_name", "ชุดสำเร็จรูป"))
+            tot = float(p.get("total_amount", 0.0) or 0.0)
+            ctk.CTkButton(
+                self.batch_preset_buttons_bar,
+                text=f"{pname} (฿{tot:,.0f})",
+                height=26,
+                corner_radius=AppTheme.RADIUS_BTN,
+                fg_color=AppTheme.COLOR_SECONDARY_BG,
+                hover_color=AppTheme.COLOR_SECONDARY_HOVER,
+                border_width=1,
+                border_color=AppTheme.COLOR_SECONDARY_BORDER,
+                text_color=AppTheme.COLOR_SECONDARY_TEXT,
+                font=(AppTheme.FONT_FAMILY, 11, "bold"),
+                command=lambda k=pid: self.load_saved_fee_preset(k),
+            ).pack(side="left", padx=(0, 5))
+
+    def load_saved_fee_preset(self, preset_key: Any):
+        preset = self.db.get_fee_preset(preset_key) if hasattr(self.db, "get_fee_preset") else None
+        if not preset or not preset.get("items"):
+            return
+        self.classroom_fees = [dict(it) for it in preset["items"]]
+        self.refresh_fee_table()
+
+    def open_fee_preset_manager_modal(self):
+        return open_fee_preset_manager_dialog(
+            self,
+            self.db,
+            self.session,
+            on_changed=self._refresh_batch_fee_preset_buttons,
+        )
 
     def _get_selected_term(self) -> str:
         """Returns the currently selected term or falls back to config/current Buddhist year term."""
@@ -722,6 +799,7 @@ class BatchClassReceiptView(ctk.CTkFrame):
     def on_config_updated(self):
         """Immediately refreshes dropdowns, active term selection, and term-scoped student data."""
         self._refresh_master_options(sync_active_term=True)
+        self._refresh_batch_fee_preset_buttons()
         if self.classroom_students:
             self._reload_classroom_students_for_term()
 
@@ -736,6 +814,7 @@ class BatchClassReceiptView(ctk.CTkFrame):
         if not version_changed and not term_changed:
             return
         self._refresh_master_options(sync_active_term=term_changed)
+        self._refresh_batch_fee_preset_buttons()
         if self.classroom_students:
             self._reload_classroom_students_for_term()
 
