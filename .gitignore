@@ -9,3 +9,12 @@ exports_output/
 scratch/
 build/
 dist/
+installer/assets/_preview/
+
+# SPVC document verification renders & Word lockfiles
+SPVC_Document/output/verification/pages/
+**/~$*.docx
+
+# Local agent/IDE runtime files
+.agents/
+.github/modernize/

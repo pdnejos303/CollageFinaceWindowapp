@@ -4,6 +4,7 @@ Tests all UI components, views, dialogs, forms, events, callbacks, and edge case
 Uses a stable shared Tk root and mocked modal waits for reliable, fast CI execution.
 """
 
+import atexit
 import os
 import sys
 import tempfile
@@ -24,7 +25,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 
 import customtkinter as ctk
 
-from core.database import DatabaseManager
+from core.database import DatabaseManager, ReceiptNumberError
 from core.models import UserSession
 from ui.theme import AppTheme
 from ui.icon_manager import IconManager
@@ -48,6 +49,7 @@ from ui.components import (
     StatCard,
     SectionHeader,
     DataTable,
+    ReceiptNumberResolutionDialog,
     open_document_file,
 )
 from ui.login_window import LoginWindow
@@ -74,6 +76,35 @@ def get_module_root():
     return _MODULE_ROOT
 
 
+def destroy_module_root():
+    global _MODULE_ROOT
+    root = _MODULE_ROOT
+    _MODULE_ROOT = None
+    if root is not None:
+        try:
+            for aid in root.tk.call("after", "info"):
+                try:
+                    root.after_cancel(aid)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        try:
+            for child in list(root.winfo_children()):
+                try:
+                    child.destroy()
+                except Exception:
+                    pass
+            if root.winfo_exists():
+                root.quit()
+                root.destroy()
+        except Exception:
+            pass
+
+
+atexit.register(destroy_module_root)
+
+
 class BaseUITestCase(unittest.TestCase):
     """Shared base TestCase that uses a single persistent module-level Tk root."""
 
@@ -95,7 +126,7 @@ class TestAppTheme(unittest.TestCase):
 
     def test_theme_constants_and_status_formatting(self):
         self.assertEqual(AppTheme.RADIUS, 0)
-        self.assertEqual(AppTheme.FONT_FAMILY, "Tahoma")
+        self.assertEqual(AppTheme.FONT_FAMILY, "Leelawadee UI")
         self.assertTrue(AppTheme.COLOR_SIDEBAR.startswith("#"))
         self.assertTrue(AppTheme.COLOR_PRIMARY_BLUE.startswith("#"))
 
@@ -407,9 +438,8 @@ class TestDashboardView(BaseUITestCase):
         self.assertIsNotNone(view.card_outstanding)
 
         # Verify header and filter_bar are inside scroll_body so the whole page scrolls
-        self.assertEqual(str(view.header.master), str(view.scroll_body._parent_frame)) if hasattr(view.scroll_body, "_parent_frame") else self.assertIsNotNone(view.header)
-        self.assertIn(view.header.winfo_parent(), (str(view.scroll_body), str(getattr(view.scroll_body, "_parent_frame", ""))))
-        self.assertIn(view.filter_bar.winfo_parent(), (str(view.scroll_body), str(getattr(view.scroll_body, "_parent_frame", ""))))
+        self.assertEqual(view.header.master, view.scroll_body)
+        self.assertEqual(view.filter_bar.master, view.scroll_body)
 
         # Test filter selection
         view.selected_level_var.set("ปวช.1")
@@ -660,6 +690,92 @@ class TestSmartReceiptPOSView(BaseUITestCase):
         self.assertTrue(os.path.exists(out_pdf))
         self.assertEqual(len(view.cart_items), 0)
 
+    def test_single_receipt_no_field_and_resolution_flow(self):
+        if not self.root:
+            self.skipTest("Tkinter display not available")
+
+        # ReceiptNumberResolutionDialog options
+        dup_err = ReceiptNumberError(
+            "duplicate",
+            reason="DUPLICATE",
+            receipt_no="700605301",
+            suggested_next_no="700605302",
+            suggested_reset_no="700600001",
+        )
+        dlg_dup = ReceiptNumberResolutionDialog(self.root, dup_err)
+        dlg_dup._choose("use_next", "700605302")
+        self.assertEqual(dlg_dup.result, ("use_next", "700605302"))
+
+        oor_err = ReceiptNumberError(
+            "out of range",
+            reason="OUT_OF_RANGE",
+            receipt_no="700605315",
+            suggested_next_no="700605302",
+            suggested_reset_no="700600001",
+            end_no="700605310",
+            count_needed=1,
+        )
+        dlg_oor = ReceiptNumberResolutionDialog(self.root, oor_err)
+        dlg_oor._choose("extend_range", "700605415")
+        self.assertEqual(dlg_oor.result, ("extend_range", "700605415"))
+
+        # SmartReceiptPOSView single receipt no field + automatic retry after resolution
+        view = SmartReceiptPOSView(
+            self.root,
+            db=self.db,
+            session=self.session,
+            config=self.config,
+            webhook=None,
+        )
+        view.pack()
+
+        self.assertTrue(hasattr(view, "entry_rcp_no"))
+        self.assertFalse(hasattr(view, "entry_rcp_prefix"))
+        view.entry_rcp_no.delete(0, "end")
+        view.entry_rcp_no.insert(0, "700605301")
+        self.assertEqual(view.get_current_receipt_no(), "700605301")
+
+        view.entry_stu_name.insert(0, "นาย ทดสอบ แก้ไขเลข")
+        view.curriculum_var.set("หลักสูตรในระบบ-ปวช")
+        view.on_change_curriculum("หลักสูตรในระบบ-ปวช")
+        cat_items = view.db.get_fee_catalog("หลักสูตรในระบบ-ปวช")
+        view.fee_item_var.set(cat_items[0]["fee_name"])
+        view.on_select_fee_item(cat_items[0]["fee_name"])
+        view.add_selected_fee_to_cart()
+
+        # Issue first receipt with 700605301 to cause a real DUPLICATE on next save
+        out_pdf1 = os.path.join(self.temp_dir, "first_rcp.pdf")
+        with (
+            patch("ui.views.messagebox.askyesno", return_value=True),
+            patch("ui.views.filedialog.asksaveasfilename", return_value=out_pdf1),
+            patch("ui.views.save_config"),
+            patch("ui.views.open_document_file", return_value=True),
+            patch("ui.views.messagebox.showinfo"),
+        ):
+            view.save_receipt_only()
+
+        # Now try issuing 700605301 again -> triggers ReceiptNumberError -> one-click use_next -> succeeds
+        view.entry_rcp_no.delete(0, "end")
+        view.entry_rcp_no.insert(0, "700605301")
+        view.entry_stu_name.insert(0, "นาย ทดสอบ ซ้ำแล้วแก้")
+        view.add_selected_fee_to_cart()
+
+        out_pdf2 = os.path.join(self.temp_dir, "resolved_rcp.pdf")
+        with (
+            patch("ui.views.messagebox.askyesno", return_value=True),
+            patch("ui.views.ask_receipt_number_resolution", return_value=("use_next", "700605302")) as mock_resolve,
+            patch("ui.views.filedialog.asksaveasfilename", return_value=out_pdf2),
+            patch("ui.views.save_config"),
+            patch("ui.views.open_document_file", return_value=True),
+            patch("ui.views.messagebox.showinfo"),
+            patch("ui.views.messagebox.showerror") as mock_err,
+        ):
+            view.save_receipt_only()
+
+        mock_resolve.assert_called_once()
+        mock_err.assert_not_called()
+        self.assertTrue(os.path.exists(out_pdf2))
+
 
 class TestStudentAndFeeCatalogView(BaseUITestCase):
     """Audits StudentAndFeeCatalogView regex class-year extraction."""
@@ -871,8 +987,13 @@ class TestReceiptGalleryView(BaseUITestCase):
         view.pack()
         self.root.update_idletasks()
 
-        self.assertEqual(len(view.all_records), 2)
-        self.assertEqual(len(view.filtered_records), 2)
+        initial_count = len(view.all_records)
+        # Contains both manually placed images plus any auto-synced DB receipts
+        self.assertGreaterEqual(initial_count, 2)
+        self.assertEqual(len(view.filtered_records), initial_count)
+        paths = {r.file_path for r in view.all_records}
+        self.assertIn(os.path.abspath(self.img1_path), paths)
+        self.assertIn(os.path.abspath(self.img2_path), paths)
 
         # Select & zoom in-app
         rec1 = next(r for r in view.filtered_records if r.file_path == os.path.abspath(self.img1_path))
@@ -893,7 +1014,7 @@ class TestReceiptGalleryView(BaseUITestCase):
 
         # Reset filters & toggle view mode
         view.reset_filters()
-        self.assertEqual(len(view.filtered_records), 2)
+        self.assertEqual(len(view.filtered_records), initial_count)
         view.toggle_view_mode()
         self.assertEqual(view.view_mode, "list")
         view.toggle_view_mode()
@@ -911,7 +1032,7 @@ class TestReceiptGalleryView(BaseUITestCase):
             view.change_gallery_folder()
 
         self.assertEqual(self.config["default_export_folder"], os.path.abspath(new_dir))
-        self.assertEqual(len(view.all_records), 2)
+        self.assertEqual(len(view.all_records), initial_count)
 
         # Delete selected image with confirmation
         view.select_record(view.filtered_records[0])
@@ -923,7 +1044,7 @@ class TestReceiptGalleryView(BaseUITestCase):
             view.delete_selected()
 
         self.assertFalse(os.path.exists(target_path))
-        self.assertEqual(len(view.all_records), 1)
+        self.assertEqual(len(view.all_records), initial_count - 1)
 
 
 class TestMainWindow(BaseUITestCase):
@@ -1011,6 +1132,278 @@ class TestMainWindow(BaseUITestCase):
             main.logout()
             self.assertEqual(logout_called, [True])
             mock_close.assert_called_once()
+
+    def test_main_window_switch_tab_settles_layout_before_reveal(self):
+        if not self.root:
+            self.skipTest("Tkinter display not available")
+
+        main = MainWindow(self.db, self.session, self.config)
+        main.root = self.root
+        main.nav_buttons = {
+            k: ctk.CTkButton(self.root, text=full) for k, full in main.nav_items_config
+        }
+        main.content_area = ctk.CTkFrame(self.root)
+        main.content_area.pack(fill="both", expand=True)
+
+        self.assertFalse(main.ensure_page_ready())
+
+        main.switch_tab("dashboard")
+        dash_view = main.current_view
+        self.assertTrue(main.ensure_page_ready())
+        self.assertEqual(dash_view.winfo_manager(), "grid")
+
+        main.switch_tab("pos")
+        pos_view = main.current_view
+        self.assertIsNot(pos_view, dash_view)
+        self.assertEqual(pos_view.winfo_manager(), "grid")
+        self.assertEqual(dash_view.winfo_manager(), "")
+
+        # Switching back to cached dashboard should call on_show and ensure_page_ready before tkraise
+        events = []
+        orig_on_show = dash_view.on_show
+        orig_tkraise = dash_view.tkraise
+        orig_ensure = main.ensure_page_ready
+
+        def tracked_on_show():
+            events.append("on_show")
+            return orig_on_show()
+
+        def tracked_ensure(view=None):
+            events.append("ensure_page_ready")
+            return orig_ensure(view)
+
+        def tracked_tkraise(*args, **kwargs):
+            events.append("tkraise")
+            return orig_tkraise(*args, **kwargs)
+
+        with patch.object(dash_view, "on_show", side_effect=tracked_on_show), \
+             patch.object(main, "ensure_page_ready", side_effect=tracked_ensure), \
+             patch.object(dash_view, "tkraise", side_effect=tracked_tkraise):
+            main.switch_tab("dashboard")
+
+        self.assertIn("on_show", events)
+        self.assertIn("ensure_page_ready", events)
+        self.assertIn("tkraise", events)
+        self.assertLess(events.index("on_show"), events.index("tkraise"))
+        self.assertLess(events.index("ensure_page_ready"), events.index("tkraise"))
+        self.assertEqual(dash_view.winfo_manager(), "grid")
+        self.assertEqual(pos_view.winfo_manager(), "")
+
+
+class TestRBACPDPAAndWebhookFixes(BaseUITestCase):
+    """Verifies real 3-role RBAC UI enforcement, PDPA citizen ID masking, and POS webhook ping fix."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.db_path = os.path.join(self.temp_dir, "test_rbac_ui.db")
+        self.db = DatabaseManager(self.db_path)
+        self.config = {
+            "college_name": "วิทยาลัยอาชีวศึกษาสุพรรณบุรี",
+            "current_semester": "2/2569",
+            "receipt_book_no": "7006",
+            "receipt_no_start": "700605433",
+            "receipt_no_end": "700999999",
+            "show_course_registration": True,
+            "auto_backup_on_exit": False,
+            "default_export_folder": self.temp_dir,
+        }
+
+    def test_students_view_pdpa_masking_and_edit_preserves_citizen_id(self):
+        if not self.root:
+            self.skipTest("Tkinter display not available")
+
+        admin_session = UserSession(1, "admin", "หัวหน้าการเงิน", "ADMIN", "การเงิน")
+        view = StudentAndFeeCatalogView(self.root, db=self.db, session=admin_session, config=self.config)
+        view.pack()
+
+        # Default display masks citizen ID with XXXXX
+        rows = [view.table.tree.item(iid).get("values") for iid in view.table.tree.get_children()]
+        row_target = next(r for r in rows if str(r[0]) == "692020101")
+        self.assertEqual(row_target[2], "1-7299-XXXXX-45-6")
+
+        # Select student and update name only -> stored 13-digit citizen_id must NOT be corrupted
+        view.on_select_row([str(x) for x in row_target])
+        self.assertEqual(view.ent_citizen_id.get(), "1-7299-XXXXX-45-6")
+        view.ent_name.delete(0, "end")
+        view.ent_name.insert(0, "นายธนภัทร ศรีสุพรรณ (แก้ไข)")
+        with patch("tkinter.messagebox.showinfo"):
+            view.save_or_update_student()
+
+        updated_stu = self.db.get_student_by_code("692020101")
+        self.assertEqual(updated_stu["full_name"], "นายธนภัทร ศรีสุพรรณ (แก้ไข)")
+        self.assertEqual(updated_stu["citizen_id"], "1729900123456")
+
+        # ADMIN toggle reveal shows full formatted ID
+        view.reveal_citizen_id_var.set(True)
+        view._on_toggle_reveal_pdpa()
+        rows_rev = [view.table.tree.item(iid).get("values") for iid in view.table.tree.get_children()]
+        row_rev = next(r for r in rows_rev if str(r[0]) == "692020101")
+        self.assertEqual(row_rev[2], "1-7299-00123-45-6")
+
+        # AUDITOR is strictly read-only and always masked
+        auditor_session = UserSession(3, "auditor", "ผู้ตรวจสอบภายใน", "AUDITOR", "ตรวจสอบภายใน")
+        aud_view = StudentAndFeeCatalogView(self.root, db=self.db, session=auditor_session, config=self.config)
+        aud_view.pack()
+        self.assertEqual(aud_view.btn_save_student.cget("state"), "disabled")
+        self.assertEqual(aud_view.btn_delete_student.cget("state"), "disabled")
+        self.assertEqual(aud_view.format_citizen_id_for_display("1729900123456"), "1-7299-XXXXX-45-6")
+        with patch("tkinter.messagebox.showwarning") as mock_warn:
+            aud_view.save_or_update_student()
+            mock_warn.assert_called_once()
+
+    def test_receipt_register_rbac_blocks_finance_and_auditor_void(self):
+        if not self.root:
+            self.skipTest("Tkinter display not available")
+
+        for role_name, uname in [("FINANCE", "finance"), ("AUDITOR", "auditor")]:
+            sess = UserSession(2, uname, uname, role_name, "การเงิน")
+            view = ReceiptRegisterView(self.root, db=self.db, session=sess, config=self.config)
+            view.pack()
+            self.assertEqual(view.btn_void.cget("state"), "disabled")
+            view.ent_void_no.delete(0, "end")
+            view.ent_void_no.insert(0, "700605308")
+            with patch("tkinter.messagebox.showwarning") as mock_warn:
+                view.void_by_number()
+                mock_warn.assert_called_once()
+            rec = self.db.get_receipt_by_no("700605308")
+            self.assertEqual(rec["status"], "ISSUED")
+
+        admin_sess = UserSession(1, "admin", "หัวหน้าการเงิน", "ADMIN", "การเงิน")
+        admin_view = ReceiptRegisterView(self.root, db=self.db, session=admin_sess, config=self.config)
+        admin_view.pack()
+        self.assertEqual(admin_view.btn_void.cget("state"), "normal")
+
+    def test_main_window_and_settings_rbac_enforcement(self):
+        if not self.root:
+            self.skipTest("Tkinter display not available")
+
+        # FINANCE cannot access settings tab
+        fin_sess = UserSession(2, "finance", "เจ้าหน้าที่การเงิน", "FINANCE", "การเงิน")
+        mw_fin = MainWindow(self.db, fin_sess, dict(self.config))
+        mw_fin.root = self.root
+        mw_fin.nav_buttons = {k: ctk.CTkButton(self.root, text=lbl) for k, lbl in mw_fin.nav_items_config}
+        mw_fin.content_area = ctk.CTkFrame(self.root)
+        mw_fin.content_area.pack(fill="both", expand=True)
+        self.assertNotIn("settings", mw_fin.get_visible_tutorial_pages())
+        self.assertIn("pos", mw_fin.get_visible_tutorial_pages())
+        with patch("tkinter.messagebox.showwarning") as mock_warn:
+            mw_fin.switch_tab("settings")
+            mock_warn.assert_called_once()
+        self.assertEqual(mw_fin.current_tab_key, "dashboard")
+
+        # AUDITOR is strictly read-only: only dashboard, students, receipts, gallery
+        aud_sess = UserSession(3, "auditor", "ผู้ตรวจสอบภายใน", "AUDITOR", "ตรวจสอบภายใน")
+        mw_aud = MainWindow(self.db, aud_sess, dict(self.config))
+        mw_aud.root = self.root
+        mw_aud.nav_buttons = {k: ctk.CTkButton(self.root, text=lbl) for k, lbl in mw_aud.nav_items_config}
+        mw_aud.content_area = ctk.CTkFrame(self.root)
+        mw_aud.content_area.pack(fill="both", expand=True)
+        visible_aud = mw_aud.get_visible_tutorial_pages()
+        self.assertEqual(visible_aud, ["dashboard", "students", "receipts", "gallery"])
+        with patch("tkinter.messagebox.showwarning") as mock_warn:
+            mw_aud.switch_tab("pos")
+            mock_warn.assert_called_once()
+
+        # Settings view blocks non-ADMIN actions (including backup/restore/webhook buttons)
+        settings_fin = SettingsAndBackupView(self.root, db=self.db, session=fin_sess, config=dict(self.config))
+        settings_fin.pack()
+        settings_fin.switch_settings_tab("backup")
+        self.assertEqual(settings_fin.btn_header_save_all.cget("state"), "disabled")
+        self.assertEqual(settings_fin.btn_quick_db_backup.cget("state"), "disabled")
+        self.assertEqual(settings_fin.btn_zip_backup.cget("state"), "disabled")
+        self.assertEqual(settings_fin.btn_restore_db.cget("state"), "disabled")
+        self.assertEqual(settings_fin.btn_save_webhook.cget("state"), "disabled")
+        with patch("tkinter.messagebox.showwarning") as mock_warn:
+            settings_fin.save_general_config()
+            settings_fin.run_quick_db_backup()
+            settings_fin.run_restore_db()
+            settings_fin.test_webhook_connection()
+            self.assertEqual(mock_warn.call_count, 4)
+
+        # ReceiptGalleryView enforces read-only for AUDITOR (blocks folder change, move, rename, delete)
+        gal_aud = ReceiptGalleryView(self.root, db=self.db, session=aud_sess, config=dict(self.config))
+        gal_aud.pack()
+        self.assertEqual(gal_aud.btn_change_folder.cget("state"), "disabled")
+        with patch("tkinter.messagebox.showwarning") as mock_warn:
+            gal_aud.change_gallery_folder()
+            gal_aud.move_selected()
+            gal_aud.rename_selected()
+            gal_aud.delete_selected()
+            self.assertEqual(mock_warn.call_count, 4)
+
+    def test_pos_advanced_mode_removed_and_webhook_in_settings(self):
+        if not self.root:
+            self.skipTest("Tkinter display not available")
+
+        admin_sess = UserSession(1, "admin", "หัวหน้าการเงิน", "ADMIN", "การเงิน")
+        webhook_mock = MagicMock()
+        webhook_mock.notify_event_async.return_value = MagicMock()
+        view = SmartReceiptPOSView(
+            self.root,
+            db=self.db,
+            session=admin_sess,
+            config=self.config,
+            webhook=webhook_mock,
+        )
+        view.pack()
+        # Advanced mode button/panel must be removed; only normal + batch remain
+        self.assertFalse(hasattr(view, "btn_tab_advanced"))
+        self.assertFalse(hasattr(view, "panel_advanced"))
+        view.set_mode("advanced")
+        self.assertEqual(view.active_mode, "normal")
+        view.set_mode("batch")
+        self.assertEqual(view.active_mode, "batch")
+
+        # Webhook ping still works cleanly via SettingsAndBackupView
+        settings_view = SettingsAndBackupView(
+            self.root,
+            db=self.db,
+            session=admin_sess,
+            config=self.config,
+            webhook=webhook_mock,
+        )
+        settings_view.pack()
+        settings_view.switch_settings_tab("backup")
+        settings_view.ent_webhook_url.delete(0, "end")
+        settings_view.ent_webhook_url.insert(0, "https://example.invalid/webhook")
+        with patch("ui.settings_view.FinanceWebhookDispatcher", return_value=webhook_mock) as mock_cls:
+            settings_view.test_webhook_connection()
+            mock_cls.assert_called_once()
+        webhook_mock.notify_event_async.assert_called_once()
+        kwargs = webhook_mock.notify_event_async.call_args.kwargs
+        self.assertEqual(kwargs.get("event_type"), "TEST_PING")
+
+    def test_batch_pos_and_course_reg_rbac_and_bank_pdpa(self):
+        if not self.root:
+            self.skipTest("Tkinter display not available")
+
+        aud_sess = UserSession(3, "auditor", "ผู้ตรวจสอบภายใน", "AUDITOR", "ตรวจสอบภายใน")
+        fin_sess = UserSession(2, "finance", "เจ้าหน้าที่การเงิน", "FINANCE", "การเงิน")
+        cfg = dict(self.config)
+        cfg["bank_account"] = "ธนาคารกรุงไทย 710-0-12345-6"
+
+        # BatchClassReceiptView disables issuing and blocks AUDITOR
+        batch_aud = BatchClassReceiptView(self.root, db=self.db, session=aud_sess, config=cfg)
+        batch_aud.pack()
+        self.assertEqual(batch_aud.btn_issue_batch.cget("state"), "disabled")
+        with patch("tkinter.messagebox.showwarning") as mock_warn:
+            batch_aud.issue_batch_classroom_receipts()
+            batch_aud.load_students_from_file(show_prompt=True)
+            self.assertEqual(mock_warn.call_count, 2)
+
+        # SecurityManager masks bank account for FINANCE
+        from core.security import SecurityManager
+        masked_bank = SecurityManager.format_bank_account_pdpa(
+            cfg["bank_account"], role=fin_sess.role, reveal=False
+        )
+        self.assertEqual(masked_bank, "ธนาคารกรุงไทย XXX-X-XX345-6")
+
+        # CourseRegistrationView blocks AUDITOR from saving
+        reg_aud = CourseRegistrationView(self.root, db=self.db, session=aud_sess, config=cfg)
+        reg_aud.pack()
+        with patch("tkinter.messagebox.showwarning") as mock_warn:
+            reg_aud.save_and_export_registration_card()
+            mock_warn.assert_called_once()
 
 
 if __name__ == "__main__":

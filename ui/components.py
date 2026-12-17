@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
@@ -108,10 +109,14 @@ class SearchableDropdown(ctk.CTkFrame):
         self.btn_arrow.pack(side="right", padx=(0, 2), pady=2)
 
         # Native tk.Entry for ultra-fast, lightweight typing & filtering
+        try:
+            _widget_scale = float(ctk.ScalingTracker.get_widget_scaling(self))
+        except Exception:
+            _widget_scale = 1.0
         self.entry = tk.Entry(
             self,
             bd=0,
-             highlightthickness=0,
+            highlightthickness=0,
             relief="flat",
             bg=fg_color,
             fg=text_color,
@@ -120,7 +125,7 @@ class SearchableDropdown(ctk.CTkFrame):
             selectforeground="#1E3A8A",
             disabledbackground=fg_color,
             disabledforeground="#94A3B8",
-            font=font,
+            font=AppTheme.tk_font(font, _widget_scale),
         )
         self.entry.pack(side="left", fill="both", expand=True, padx=(10, 4), pady=2)
         self._set_entry_text(initial_val)
@@ -390,6 +395,11 @@ class SearchableDropdown(ctk.CTkFrame):
         container = tk.Frame(self._popup, bg=self._dropdown_fg_color, bd=0)
         container.pack(fill="both", expand=True)
 
+        try:
+            _widget_scale = float(ctk.ScalingTracker.get_widget_scaling(self))
+        except Exception:
+            _widget_scale = 1.0
+
         self._sb = ttk.Scrollbar(container, orient="vertical")
         self._listbox = tk.Listbox(
             container,
@@ -397,7 +407,7 @@ class SearchableDropdown(ctk.CTkFrame):
             fg=self._dropdown_text_color,
             selectbackground="#DBEAFE",
             selectforeground="#1E3A8A",
-            font=self._dropdown_font,
+            font=AppTheme.tk_font(self._dropdown_font, _widget_scale),
             bd=0,
             highlightthickness=0,
             relief="flat",
@@ -452,7 +462,13 @@ class SearchableDropdown(ctk.CTkFrame):
             self._listbox.see(sel_idx)
 
         # Position & size popup cleanly directly beneath the dropdown widget
-        self.update_idletasks()
+        w = self.winfo_width()
+        if w <= 1:
+            self.update_idletasks()
+            w = self.winfo_width()
+            if w <= 1:
+                w = getattr(self, "_current_width", 160)
+
         count = max(1, len(self._filtered_values))
         visible_rows = min(count, 8)
         row_h = 26
@@ -466,9 +482,6 @@ class SearchableDropdown(ctk.CTkFrame):
                 scrollbar.pack_forget()
 
         # The popup width should match the dropdown widget width, but be capped at a readable max (560px)
-        w = self.winfo_width()
-        if w <= 1:
-            w = getattr(self, "_current_width", 160)
         popup_w = max(160, min(w, 560))
 
         x = self.winfo_rootx()
@@ -482,24 +495,19 @@ class SearchableDropdown(ctk.CTkFrame):
             except Exception:
                 pass
 
-        try:
-            scale = ctk.ScalingTracker.get_window_scaling(self.winfo_toplevel())
-        except Exception:
-            scale = 1.0
-
-        physical_screen_w = int(self.winfo_screenwidth() * scale)
-        physical_screen_h = int(self.winfo_screenheight() * scale)
+        screen_w = self.winfo_screenwidth()
+        screen_h = self.winfo_screenheight()
 
         # If popup exceeds bottom of screen, open upwards above the dropdown
-        if y + popup_h > physical_screen_h - 40:
+        if y + popup_h > screen_h - 40:
             y = max(10, self.winfo_rooty() - popup_h - 2)
 
-        # Keep popup width within physical screen width without moving x unless near screen edge
-        if x + popup_w > physical_screen_w - 10:
-            if x < physical_screen_w - 150:
-                popup_w = max(140, physical_screen_w - x - 10)
+        # Keep popup width within screen width without moving x unless near screen edge
+        if x + popup_w > screen_w - 10:
+            if x < screen_w - 150:
+                popup_w = max(140, screen_w - x - 10)
             else:
-                x = max(10, physical_screen_w - popup_w - 10)
+                x = max(10, screen_w - popup_w - 10)
 
         self._popup.wm_geometry(f"{popup_w}x{popup_h}+{x}+{y}")
         self._popup.deiconify()
@@ -894,6 +902,13 @@ class DataTable(ctk.CTkFrame):
         self._pre_drag_selection: Tuple[str, ...] = ()
         self._is_dragging: bool = False
 
+        try:
+            _widget_scale = float(ctk.ScalingTracker.get_widget_scaling(self))
+        except Exception:
+            _widget_scale = 1.0
+        _tree_body_font = AppTheme.tk_font(AppTheme.FONT_BODY, _widget_scale)
+        _tree_head_font = AppTheme.tk_font(AppTheme.FONT_LABEL, _widget_scale)
+
         root = self._root()
         style = ttk.Style()
         if root not in DataTable._styled_roots or style.theme_use() != "clam":
@@ -906,17 +921,17 @@ class DataTable(ctk.CTkFrame):
                 "GodApp.Treeview",
                 background="#FFFFFF",
                 foreground=AppTheme.COLOR_TEXT,
-                rowheight=40,
+                rowheight=max(40, round(42 * _widget_scale)),
                 fieldbackground="#FFFFFF",
-                font=AppTheme.FONT_BODY,
+                font=_tree_body_font,
                 borderwidth=0,
             )
             style.configure(
                 "GodApp.Treeview.Heading",
                 background="#F8FAFC",
                 foreground=AppTheme.COLOR_TEXT_SECONDARY,
-                font=AppTheme.FONT_LABEL,
-                padding=(10, 8),
+                font=_tree_head_font,
+                padding=(round(10 * _widget_scale), round(8 * _widget_scale)),
                 relief="flat",
                 borderwidth=0,
             )
@@ -1013,8 +1028,9 @@ class DataTable(ctk.CTkFrame):
         )
         self.btn_last.pack(side="left", padx=2)
 
-        hsb = ttk.Scrollbar(self, orient="horizontal")
-        hsb.pack(side="bottom", fill="x", padx=0, pady=0)
+        self._hsb = ttk.Scrollbar(self, orient="horizontal")
+        self._hsb.pack(side="bottom", fill="x", padx=0, pady=0)
+        hsb = self._hsb
 
         table_box = ctk.CTkFrame(self, fg_color="transparent")
         table_box.pack(side="top", fill="both", expand=True, padx=0, pady=0)
@@ -1033,9 +1049,9 @@ class DataTable(ctk.CTkFrame):
             self.tree.heading(col_id, text=heading)
             self.tree.column(col_id, width=width, minwidth=max(35, width - 25), anchor=anchor, stretch=True)
 
-        self.tree.tag_configure("PAID", background="#FFFFFF", foreground="#0F172A", font=(AppTheme.FONT_FAMILY, 13))
-        self.tree.tag_configure("ODD", background="#F8FAFC", foreground="#0F172A", font=(AppTheme.FONT_FAMILY, 13))
-        self.tree.tag_configure("VOIDED", background="#FEF2F2", foreground="#991B1B", font=(AppTheme.FONT_FAMILY, 13))
+        self.tree.tag_configure("PAID", background="#FFFFFF", foreground="#0F172A", font=_tree_body_font)
+        self.tree.tag_configure("ODD", background="#F8FAFC", foreground="#0F172A", font=_tree_body_font)
+        self.tree.tag_configure("VOIDED", background="#FEF2F2", foreground="#991B1B", font=_tree_body_font)
 
         vsb = ttk.Scrollbar(table_box, orient="vertical", command=self.tree.yview)
         hsb.configure(command=self.tree.xview)
@@ -1220,7 +1236,7 @@ class DataTable(ctk.CTkFrame):
             if page is None:
                 self.current_page = 1
             if self.total_count > self.page_size and not self.pagination_bar.winfo_ismapped():
-                self.pagination_bar.pack(side="bottom", fill="x", padx=0, pady=0)
+                self.pagination_bar.pack(side="bottom", fill="x", padx=0, pady=0, before=self._hsb)
             self._render_client_page()
 
     def get_selected_values(self) -> Optional[List[str]]:
@@ -1292,6 +1308,196 @@ def open_document_file(file_path: str, parent: Optional[Any] = None) -> bool:
             parent=parent,
         )
         return False
+
+
+def _compute_extended_end_no(end_no: str, receipt_no: str, count_needed: int) -> Optional[str]:
+    """Compute a new end_no bumped by max(100, count_needed) while preserving prefix and zero-padding."""
+    m_end = re.match(r"^(.*?)(\d+)$", (end_no or "").strip())
+    m_rcp = re.match(r"^(.*?)(\d+)$", (receipt_no or "").strip())
+    if not m_end and not m_rcp:
+        return None
+
+    if m_end:
+        prefix, end_digits = m_end.group(1), m_end.group(2)
+        end_int = int(end_digits)
+        width = len(end_digits)
+    else:
+        prefix, rcp_digits = m_rcp.group(1), m_rcp.group(2)
+        end_int = int(rcp_digits)
+        width = len(rcp_digits)
+
+    if m_rcp:
+        rcp_int = int(m_rcp.group(2))
+        width = max(width, len(m_rcp.group(2)))
+        base_int = max(end_int, rcp_int + max(1, count_needed) - 1)
+    else:
+        base_int = end_int
+
+    bump = max(100, int(count_needed or 1))
+    new_end_int = base_int + bump
+    return f"{prefix}{str(new_end_int).zfill(width)}"
+
+
+class ReceiptNumberResolutionDialog(ctk.CTkToplevel):
+    """
+    Modal dialog explaining why a receipt number failed validation/uniqueness
+    and offering one-click resolution actions.
+    """
+
+    def __init__(self, parent, err: Exception):
+        super().__init__(parent)
+        self.result: Tuple[str, Optional[str]] = ("cancel", None)
+
+        reason = str(getattr(err, "reason", "") or "").upper()
+        receipt_no = str(getattr(err, "receipt_no", "") or "").strip()
+        suggested_next_no = str(getattr(err, "suggested_next_no", "") or "").strip()
+        suggested_reset_no = str(getattr(err, "suggested_reset_no", "") or "").strip()
+        end_no = str(getattr(err, "end_no", "") or "").strip()
+        count_needed = int(getattr(err, "count_needed", 1) or 1)
+
+        self.title("แก้ไขปัญหาเลขที่ใบเสร็จ")
+        self.resizable(False, False)
+        self.configure(fg_color=AppTheme.COLOR_SURFACE)
+
+        master_win = parent.winfo_toplevel() if hasattr(parent, "winfo_toplevel") else parent
+        try:
+            self.transient(master_win)
+        except Exception:
+            pass
+
+        if reason == "DUPLICATE":
+            headline = f"เลขที่ใบเสร็จ '{receipt_no or '-'}' ซ้ำกับในระบบ"
+            detail = (
+                "สาเหตุ: เลขที่ใบเสร็จนี้ถูกใช้งานไปแล้วในฐานข้อมูล (ไม่สามารถออกเลขซ้ำได้)\n"
+                "วิธีแก้ไข: คุณสามารถกดใช้เลขถัดไปที่ยังไม่ซ้ำ หรือเริ่มนับใหม่จากเลขน้อยได้ทันที"
+            )
+        elif reason == "OUT_OF_RANGE":
+            headline = f"เลขที่ใบเสร็จ '{receipt_no or '-'}' เกินช่วงที่กำหนด (สิ้นสุด: {end_no or '-'})"
+            detail = (
+                f"สาเหตุ: ระบบตั้งค่าช่วงเลขที่ใบเสร็จสิ้นสุดไว้ที่ {end_no or '-'} "
+                f"(ต้องการใช้ {count_needed:,} เลข)\n"
+                "วิธีแก้ไข: สามารถขยายช่วงเลขที่สิ้นสุด ใช้เลขถัดไปที่ว่าง หรือเริ่มนับใหม่จากเลขน้อยได้ทันที"
+            )
+        elif reason == "EMPTY":
+            headline = "ยังไม่ได้ระบุเลขที่ใบเสร็จ"
+            detail = (
+                "สาเหตุ: ช่องเลขที่ใบเสร็จว่างเปล่า ไม่สามารถบันทึกใบเสร็จได้\n"
+                "วิธีแก้ไข: กดใช้เลขถัดไปอัตโนมัติ หรือกลับไปกรอกเลขที่ใบเสร็จด้วยตนเอง"
+            )
+        else:
+            headline = "ไม่สามารถใช้เลขที่ใบเสร็จนี้ได้"
+            detail = f"สาเหตุ: {str(err)}\nวิธีแก้ไข: เลือกเลขที่ใบเสร็จใหม่หรือปรับช่วงเลขที่ใบเสร็จ"
+
+        container = ctk.CTkFrame(self, fg_color="transparent")
+        container.pack(fill="both", expand=True, padx=20, pady=18)
+
+        ctk.CTkLabel(
+            container,
+            text=headline,
+            font=AppTheme.FONT_SECTION,
+            text_color=AppTheme.COLOR_DANGER,
+            anchor="w",
+            justify="left",
+            wraplength=460,
+        ).pack(fill="x", pady=(0, 8))
+
+        ctk.CTkLabel(
+            container,
+            text=detail,
+            font=AppTheme.FONT_BODY,
+            text_color=AppTheme.COLOR_TEXT_SECONDARY,
+            anchor="w",
+            justify="left",
+            wraplength=460,
+        ).pack(fill="x", pady=(0, 14))
+
+        btn_frame = ctk.CTkFrame(container, fg_color="transparent")
+        btn_frame.pack(fill="x")
+
+        if suggested_next_no:
+            ctk.CTkButton(
+                btn_frame,
+                text=f"ต่อจากเลขเดิม (ใช้เลขถัดไป: {suggested_next_no})",
+                height=38,
+                corner_radius=AppTheme.RADIUS_BTN,
+                fg_color=AppTheme.COLOR_PRIMARY_BLUE,
+                hover_color=AppTheme.COLOR_PRIMARY_BLUE_HOVER,
+                text_color="#FFFFFF",
+                font=AppTheme.FONT_LABEL,
+                command=lambda: self._choose("use_next", suggested_next_no),
+            ).pack(fill="x", pady=(0, 8))
+
+        if reason == "OUT_OF_RANGE":
+            new_end_no = _compute_extended_end_no(end_no, receipt_no, count_needed)
+            if new_end_no:
+                ctk.CTkButton(
+                    btn_frame,
+                    text=f"ขยายช่วงเลขที่สิ้นสุดเป็น {new_end_no} แล้วบันทึกต่อ",
+                    height=38,
+                    corner_radius=AppTheme.RADIUS_BTN,
+                    fg_color=AppTheme.COLOR_SUCCESS,
+                    hover_color=AppTheme.COLOR_SUCCESS_HOVER,
+                    text_color="#FFFFFF",
+                    font=AppTheme.FONT_LABEL,
+                    command=lambda v=new_end_no: self._choose("extend_range", v),
+                ).pack(fill="x", pady=(0, 8))
+
+        if suggested_reset_no:
+            ctk.CTkButton(
+                btn_frame,
+                text=f"เริ่มนับใหม่จากเลขน้อย ({suggested_reset_no})",
+                height=36,
+                corner_radius=AppTheme.RADIUS_BTN,
+                fg_color=AppTheme.COLOR_SECONDARY_BG,
+                hover_color=AppTheme.COLOR_SECONDARY_HOVER,
+                text_color=AppTheme.COLOR_SECONDARY_TEXT,
+                font=AppTheme.FONT_LABEL,
+                command=lambda: self._choose("reset_low", suggested_reset_no),
+            ).pack(fill="x", pady=(0, 8))
+
+        ctk.CTkButton(
+            btn_frame,
+            text="แก้ไขเลขเอง / ยกเลิก",
+            height=34,
+            corner_radius=AppTheme.RADIUS_BTN,
+            fg_color=AppTheme.COLOR_NEUTRAL_BTN,
+            hover_color=AppTheme.COLOR_NEUTRAL_BTN_HOVER,
+            text_color=AppTheme.COLOR_TEXT_SECONDARY,
+            font=AppTheme.FONT_LABEL,
+            command=self._on_cancel,
+        ).pack(fill="x")
+
+        self.protocol("WM_DELETE_WINDOW", self._on_cancel)
+        self.bind("<Escape>", lambda _e: self._on_cancel())
+
+        self.update_idletasks()
+        try:
+            px = master_win.winfo_rootx() + max(0, (master_win.winfo_width() - self.winfo_reqwidth()) // 2)
+            py = master_win.winfo_rooty() + max(0, (master_win.winfo_height() - self.winfo_reqheight()) // 2)
+            self.geometry(f"+{px}+{py}")
+        except Exception:
+            pass
+
+        try:
+            self.grab_set()
+        except Exception:
+            pass
+        self.focus_force()
+
+    def _choose(self, action: str, value: Optional[str]):
+        self.result = (action, value)
+        self.destroy()
+
+    def _on_cancel(self):
+        self.result = ("cancel", None)
+        self.destroy()
+
+
+def ask_receipt_number_resolution(parent, err: Exception) -> Tuple[str, Optional[str]]:
+    """Show ReceiptNumberResolutionDialog modally and return (action, value)."""
+    dialog = ReceiptNumberResolutionDialog(parent, err)
+    dialog.wait_window(dialog)
+    return dialog.result
 
 
 def format_export_folder_button_text(config: Dict[str, Any], max_len: int = 16) -> str:

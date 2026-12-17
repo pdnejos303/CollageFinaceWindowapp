@@ -12,18 +12,25 @@ from ui.theme import AppTheme
 class LoginWindow:
     """Clean, Fast Login Window for Suphanburi Vocational College (SPVC) Receipt System."""
 
-    def __init__(self, db: DatabaseManager, college_name: str):
+    def __init__(self, db: DatabaseManager, college_name: str, root: Optional[ctk.CTk] = None):
         self.db = db
         self.college_name = college_name
+        self.root = root
         self.session: Optional[UserSession] = None
 
     def show(self) -> Optional[UserSession]:
         ctk.set_appearance_mode("Light")
         ctk.set_default_color_theme("blue")
 
-        app = ctk.CTk()
+        owns_root = self.root is None
+        app = ctk.CTk() if owns_root else self.root
         IconManager.set_window_icon(app)
         app.title("SPVC Smart Receipt - ระบบออกใบเสร็จรับเงิน วิทยาลัยอาชีวศึกษาสุพรรณบุรี")
+        try:
+            app.state("normal")
+        except Exception:
+            pass
+        app.minsize(500, 560)
         app.geometry("500x560")
         app.resizable(False, False)
         app.configure(fg_color=AppTheme.COLOR_BG)
@@ -31,10 +38,13 @@ class LoginWindow:
         app.update_idletasks()
         x = (app.winfo_screenwidth() // 2) - (500 // 2)
         y = (app.winfo_screenheight() // 2) - (560 // 2)
-        app.geometry(f"+{x}+{y}")
+        app.geometry(f"500x560+{x}+{y}")
+
+        container = ctk.CTkFrame(app, fg_color="transparent", corner_radius=0)
+        container.pack(fill="both", expand=True)
 
         # Top Brand Banner (Compact 110px with Vector Brand Icon)
-        banner = ctk.CTkFrame(app, fg_color=AppTheme.COLOR_SIDEBAR, corner_radius=0, height=110)
+        banner = ctk.CTkFrame(container, fg_color=AppTheme.COLOR_SIDEBAR, corner_radius=0, height=110)
         banner.pack(fill="x", side="top")
         banner.pack_propagate(False)
 
@@ -60,7 +70,7 @@ class LoginWindow:
 
         # Login Card Container
         card = ctk.CTkFrame(
-            app,
+            container,
             corner_radius=AppTheme.RADIUS,
             fg_color=AppTheme.COLOR_SURFACE,
             border_width=1,
@@ -116,6 +126,26 @@ class LoginWindow:
         entry_pass.pack(fill="x", padx=28, pady=(4, 20))
         entry_pass.insert(0, "admin123")
 
+        def _close_login_window():
+            if owns_root:
+                try:
+                    for aid in app.tk.call("after", "info"):
+                        try:
+                            app.after_cancel(aid)
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
+                app.destroy()
+            else:
+                try:
+                    container.destroy()
+                except Exception:
+                    pass
+                app.quit()
+
+        app.protocol("WM_DELETE_WINDOW", _close_login_window)
+
         def do_login(_event=None):
             u = entry_user.get().strip()
             p = entry_pass.get().strip()
@@ -136,7 +166,7 @@ class LoginWindow:
                 role=user_row["role"],
                 department=user_row["department"],
             )
-            app.destroy()
+            _close_login_window()
 
         entry_pass.bind("<Return>", do_login)
 

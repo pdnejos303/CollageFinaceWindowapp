@@ -1,4 +1,5 @@
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -10,16 +11,30 @@ from core.database import DatabaseManager
 from core.receipt_gallery import (
     SUPPORTED_IMAGE_EXTS,
     ReceiptImageRecord,
+    build_receipt_image_filename,
+    compute_gallery_folder_signature,
     copy_receipt_image,
     delete_receipt_image,
+    ensure_receipt_image,
     extract_receipt_no_from_filename,
     filter_receipt_images,
+    find_best_receipt_image,
+    find_matching_records,
     get_gallery_filter_options,
+    get_linked_receipt_image_map,
     migrate_receipt_folder,
     move_receipt_image,
+    normalize_receipt_no,
+    receipt_no_match_keys,
+    receipt_nos_match,
     rename_receipt_image,
+    resolve_gallery_folder,
+    sanitize_receipt_no_for_filename,
     scan_receipt_images,
+    sync_batch_receipt_images,
+    sync_receipt_image,
 )
+from exporters.image_exporter import ReceiptImageExporter, render_receipt_to_image
 
 
 def _create_dummy_file(path: str, content: bytes = b"PNGDATA", mtime: float = None) -> str:
@@ -33,13 +48,12 @@ def _create_dummy_file(path: str, content: bytes = b"PNGDATA", mtime: float = No
 
 class TestReceiptGallery(unittest.TestCase):
     def setUp(self):
-        self.tmpdir = tempfile.TemporaryDirectory()
-        self.root = self.tmpdir.name
+        self.root = tempfile.mkdtemp()
         self.db_path = os.path.join(self.root, "test_gallery.db")
         self.db = DatabaseManager(self.db_path)
 
     def tearDown(self):
-        self.tmpdir.cleanup()
+        shutil.rmtree(self.root, ignore_errors=True)
 
     def _insert_receipt(
         self,
@@ -307,6 +321,208 @@ class TestReceiptGallery(unittest.TestCase):
         self.assertEqual(res_move["errors"], [])
         self.assertFalse(os.path.exists(os.path.join(src_dir, "Receipt_1.png")))
         self.assertTrue(os.path.isfile(os.path.join(dest_dir2, "Receipt_1.png")))
+
+    def test_receipt_no_normalization_matching_and_filename_helpers(self):
+        # Normalization & key generation
+        self.assertEqual(normalize_receipt_no("  rcp/2569_0001 "), "RCP-2569-0001")
+        self.assertEqual(normalize_receipt_no(""), "")
+
+        # Exact, prefix, separator, case, zero-padded matches
+        self.assertTrue(receipt_nos_match("RCP-2569-0001", "rcp/2569/0001"))
+        self.assertTrue(receipt_nos_match("RC-00125", "RC125"))
+        self.assertTrue(receipt_nos_match("00042", "42"))
+        self.assertTrue(receipt_nos_match("69/0001", "69-1"))
+        self.assertTrue(receipt_nos_match("7006-0042", "7006/0042"))
+
+        # Must NOT falsely collide distinct numeric tokens
+        self.assertFalse(receipt_nos_match("2569-01", "2569-10"))
+        self.assertFalse(receipt_nos_match("7006-0001", "7006-0002"))
+        self.assertFalse(receipt_nos_match("", "7006-0001"))
+
+        # Sanitization preserves '/' -> '-' so extraction keeps the full token
+        self.assertEqual(sanitize_receipt_no_for_filename("69/0001"), "69-0001")
+        self.assertEqual(sanitize_receipt_no_for_filename("RCP:2569/009*"), "RCP-2569-009")
+        self.assertEqual(sanitize_receipt_no_for_filename(""), "UNKNOWN")
+
+        fname = build_receipt_image_filename("69/0001", student_name="นาย สมชาย / ใจดี", ext=".png")
+        self.assertTrue(fname.startswith("Receipt_69-0001_"))
+        self.assertTrue(fname.endswith(".png"))
+        self.assertEqual(extract_receipt_no_from_filename(fname), "69-0001")
+        self.assertTrue(receipt_nos_match("69/0001", extract_receipt_no_from_filename(fname)))
+
+        # Prefix underscore & reprint extraction
+        self.assertEqual(extract_receipt_no_from_filename("Receipt_RC_00125_สมชาย.png"), "RC_00125")
+        self.assertEqual(extract_receipt_no_from_filename("Receipt_RCP_2569_0001_สมชาย.png"), "RCP_2569_0001")
+        self.assertEqual(extract_receipt_no_from_filename("Reprint_Receipt_INV2026_001_สมชาย.jpg"), "INV2026_001")
+        self.assertTrue(receipt_nos_match("RCP-2569-0001", extract_receipt_no_from_filename("Receipt_RCP_2569_0001_สมชาย.png")))
+
+    def test_normalized_db_enrichment_and_linked_lookup_map(self):
+        gallery = os.path.join(self.root, "gallery_norm")
+        self._insert_receipt(
+            "69/0001",
+            student_name="นาย หนึ่ง สอง",
+            class_group="ปวช.1/2",
+            education_level="ปวช.1",
+            receipt_date="2026-11-20",
+            net_total=1800.0,
+            status="ISSUED",
+        )
+        self._insert_receipt(
+            "RC-00125",
+            student_name="นางสาว สาม สี่",
+            class_group="ปวส.2/1",
+            education_level="ปวส.2",
+            receipt_date="2026-11-21",
+            net_total=3200.0,
+            status="ISSUED",
+        )
+
+        # Older and newer images for 69/0001, plus underscore legacy format for RC-00125
+        old_p = _create_dummy_file(os.path.join(gallery, "Receipt_69_0001_legacy.png"), b"OLD", mtime=1000.0)
+        new_p = _create_dummy_file(os.path.join(gallery, "Reprint_Receipt_69-0001_นาย_หนึ่ง.png"), b"NEW", mtime=2000.0)
+        rc_p = _create_dummy_file(os.path.join(gallery, "sub", "Receipt_RC125_สมหญิง.jpg"), b"RC", mtime=1500.0)
+        unlinked_p = _create_dummy_file(os.path.join(gallery, "random_note.png"), b"X", mtime=500.0)
+
+        # scan_receipt_images canonicalizes receipt_no & sets is_linked=True
+        recs = scan_receipt_images(gallery, db=self.db, recursive=True)
+        by_path = {os.path.realpath(r.file_path): r for r in recs}
+
+        rec_new = by_path[os.path.realpath(new_p)]
+        self.assertTrue(rec_new.is_linked)
+        self.assertEqual(rec_new.receipt_no, "69/0001")
+        self.assertEqual(rec_new.student_name, "นาย หนึ่ง สอง")
+        self.assertEqual(rec_new.student_code, "692020101")
+
+        rec_old = by_path[os.path.realpath(old_p)]
+        self.assertTrue(rec_old.is_linked)
+        self.assertEqual(rec_old.receipt_no, "69/0001")
+
+        rec_rc = by_path[os.path.realpath(rc_p)]
+        self.assertTrue(rec_rc.is_linked)
+        self.assertEqual(rec_rc.receipt_no, "RC-00125")
+        self.assertEqual(rec_rc.student_name, "นางสาว สาม สี่")
+
+        rec_unlinked = by_path[os.path.realpath(unlinked_p)]
+        self.assertFalse(rec_unlinked.is_linked)
+
+        # Fast lookup map picks newest/best match
+        linked_map = get_linked_receipt_image_map(
+            folder=gallery,
+            receipt_nos=["69/0001", "RC-00125", "MISSING-999"],
+            recursive=True,
+        )
+        self.assertEqual(os.path.realpath(linked_map["69/0001"]), os.path.realpath(new_p))
+        self.assertEqual(os.path.realpath(linked_map["RC-00125"]), os.path.realpath(rc_p))
+        self.assertNotIn("MISSING-999", linked_map)
+
+        # find_best_receipt_image & find_matching_records ranking (explicit file_path wins)
+        self.assertEqual(
+            os.path.realpath(find_best_receipt_image("69/0001", folder=gallery)),
+            os.path.realpath(new_p),
+        )
+        matches_default = find_matching_records(recs, "69/0001")
+        self.assertEqual(os.path.realpath(matches_default[0].file_path), os.path.realpath(new_p))
+        matches_pinned = find_matching_records(recs, "69/0001", file_path=old_p)
+        self.assertEqual(os.path.realpath(matches_pinned[0].file_path), os.path.realpath(old_p))
+
+    def test_ensure_sync_void_regeneration_and_batch_sync(self):
+        from PIL import Image
+
+        gallery = os.path.join(self.root, "gallery_gen")
+        cfg = {
+            "college_name": "วิทยาลัยอาชีวศึกษาสุพรรณบุรี",
+            "default_export_folder": gallery,
+            "bill_template_style": "CLASSIC",
+        }
+        self.assertEqual(resolve_gallery_folder(config=cfg), os.path.abspath(gallery))
+
+        # Insert a real receipt via DatabaseManager so items + metadata exist
+        self._insert_receipt(
+            "7006/0001",
+            student_name="นางสาว ทดสอบ สร้างภาพ",
+            class_group="ปวช.2/1",
+            education_level="ปวช.2",
+            receipt_date="2026-11-22",
+            net_total=2450.0,
+            status="ISSUED",
+        )
+
+        # 1. Missing receipt -> (None, False)
+        none_path, none_gen = ensure_receipt_image(self.db, cfg, "NO-SUCH-9999")
+        self.assertIsNone(none_path)
+        self.assertFalse(none_gen)
+
+        # 2. Existing DB receipt without image -> auto-generates valid A4 PNG
+        gen_path, was_gen = ensure_receipt_image(self.db, cfg, "7006/0001")
+        self.assertTrue(was_gen)
+        self.assertIsNotNone(gen_path)
+        self.assertTrue(os.path.isfile(gen_path))
+        with Image.open(gen_path) as im:
+            self.assertEqual(im.format, "PNG")
+            self.assertEqual(im.size, (1240, 1754))
+        with open(gen_path, "rb") as f:
+            issued_bytes = f.read()
+
+        sig_before = compute_gallery_folder_signature(gallery, recursive=True)
+        mtime_before = os.stat(gen_path).st_mtime
+
+        # 3. Calling ensure again without force returns existing without regenerating
+        same_path, was_gen2 = ensure_receipt_image(self.db, cfg, "7006/0001")
+        self.assertFalse(was_gen2)
+        self.assertEqual(os.path.realpath(same_path), os.path.realpath(gen_path))
+
+        # 4. Void receipt in DB and sync -> overwrites PNG in-place with VOIDED stamp + strictly newer mtime
+        with self.db._connect() as conn:
+            conn.execute(
+                "UPDATE receipts SET status = 'VOIDED', void_reason = 'ออกผิดห้อง' WHERE receipt_no = ?",
+                ("7006/0001",),
+            )
+            conn.commit()
+
+        synced_path = sync_receipt_image(self.db, cfg, "7006/0001", overwrite=True)
+        self.assertEqual(os.path.realpath(synced_path), os.path.realpath(gen_path))
+        mtime_after = os.stat(synced_path).st_mtime
+        sig_after = compute_gallery_folder_signature(gallery, recursive=True)
+        self.assertGreater(mtime_after, mtime_before)
+        self.assertNotEqual(sig_before, sig_after)
+        with open(synced_path, "rb") as f:
+            voided_bytes = f.read()
+        self.assertNotEqual(issued_bytes, voided_bytes)
+
+        # 5. Modern template & ReceiptImageExporter direct rendering
+        modern_path = os.path.join(self.root, "modern_rcp.png")
+        exporter = ReceiptImageExporter(save_path=modern_path, college_name=cfg["college_name"])
+        out_mod = exporter.export(
+            {
+                "receipt_no": "MOD-2569-001",
+                "receipt_date": "2026-11-23",
+                "full_name": "นาย โมเดิร์น ทดสอบ",
+                "student_code": "692090199",
+                "class_group": "ปวส.1/1",
+                "net_total_amount": 1500.0,
+                "status": "VOIDED",
+                "void_reason": "ยกเลิกทดสอบ",
+                "template_style": "MODERN",
+                "items": [{"item_name": "ค่าลงทะเบียน", "quantity": 1, "unit_price": 1500.0, "line_total": 1500.0}],
+            },
+            metadata=cfg,
+        )
+        self.assertTrue(os.path.isfile(out_mod))
+
+        # 6. Batch sync generates missing, preserves existing, reports failures cleanly
+        self._insert_receipt("7006/0002", student_name="นาย แบทช์ หนึ่ง", net_total=1000.0)
+        self._insert_receipt("7006/0003", student_name="นาย แบทช์ สอง", net_total=1200.0)
+        batch_res = sync_batch_receipt_images(
+            self.db,
+            cfg,
+            ["7006/0001", "7006/0002", "7006/0003", "NON_EXISTENT_X"],
+            overwrite=False,
+        )
+        self.assertEqual(batch_res["existing"], 1)
+        self.assertEqual(batch_res["generated"], 2)
+        self.assertEqual(batch_res["failed"], 1)
+        self.assertTrue(os.path.isfile(batch_res["paths"]["7006/0002"]))
+        self.assertTrue(os.path.isfile(batch_res["paths"]["7006/0003"]))
 
 
 if __name__ == "__main__":

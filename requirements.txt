@@ -1,0 +1,15 @@
+# Core Desktop GUI & Image Processing
+customtkinter==6.0.0
+Pillow==12.2.0
+
+# Document & Report Exporters (PDF, Word, Excel)
+fpdf2==2.8.9
+python-docx==1.2.0
+openpyxl==3.1.5
+
+# Optional Enterprise Database (PostgreSQL)
+psycopg2-binary==2.9.12
+
+# Packaging & Automated Testing
+pyinstaller==6.10.0
+pytest==8.3.4

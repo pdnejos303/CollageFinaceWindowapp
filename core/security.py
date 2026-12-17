@@ -11,27 +11,28 @@ ROLE_PERMISSIONS: Dict[str, List[str]] = {
         "dashboard.view",
         "students.view", "students.manage", "students.pay",
         "ledger.view", "ledger.create", "ledger.void",
-        "budget.view", "budget.manage", "budget.approve",
-        "payroll.view", "payroll.manage", "payroll.pay",
+        "receipts.view", "receipts.create", "receipts.void",
+        "gallery.view", "gallery.manage",
         "audit.view",
-        "settings.manage"
+        "settings.manage",
+        "pdpa.reveal",
     ],
     "FINANCE": [
         "dashboard.view",
         "students.view", "students.manage", "students.pay",
         "ledger.view", "ledger.create",
-        "budget.view", "budget.manage",
-        "payroll.view", "payroll.manage", "payroll.pay",
-        "audit.view"
+        "receipts.view", "receipts.create",
+        "gallery.view", "gallery.manage",
+        "audit.view",
     ],
     "AUDITOR": [
         "dashboard.view",
         "students.view",
         "ledger.view",
-        "budget.view",
-        "payroll.view",
-        "audit.view"
-    ]
+        "receipts.view",
+        "gallery.view",
+        "audit.view",
+    ],
 }
 
 
@@ -88,6 +89,23 @@ class SecurityManager:
             return digits[:3] + "X" * (len(digits) - 5) + digits[-2:]
         return "XXX-XXXX-XXXX"
 
+    @classmethod
+    def format_citizen_id_pdpa(cls, citizen_id: str, role: str = "", reveal: bool = False) -> str:
+        """
+        Formats a citizen ID for UI display under PDPA rules:
+        - Masked by default (e.g. 1-7299-XXXXX-45-6) for all roles.
+        - Full 13-digit formatted ID is returned ONLY when reveal=True AND role has 'pdpa.reveal' (ADMIN).
+        """
+        raw = str(citizen_id or "").strip()
+        if not raw:
+            return ""
+        if reveal and cls.has_permission(role, "pdpa.reveal"):
+            digits = re.sub(r"\D", "", raw)
+            if len(digits) == 13:
+                return f"{digits[0]}-{digits[1:5]}-{digits[5:10]}-{digits[10:12]}-{digits[12]}"
+            return raw
+        return cls.mask_citizen_id(raw)
+
     @staticmethod
     def mask_bank_account(acc_no: str) -> str:
         """Masks a bank account number for PDPA compliance (e.g. XXX-X-XX456-7)."""
@@ -101,6 +119,25 @@ class SecurityManager:
         if len(digits) >= 4:
             return "X" * (len(digits) - 4) + digits[-4:]
         return "XXX-X-XXXXX-X"
+
+    @classmethod
+    def format_bank_account_pdpa(cls, acc_no: str, role: str = "", reveal: bool = False) -> str:
+        """
+        Formats a bank account string for UI display under PDPA rules:
+        - Masked by default (preserving any leading bank name label, e.g. 'ธนาคารกรุงไทย XXX-X-XX345-6').
+        - Full account number is returned ONLY when reveal=True AND role has 'pdpa.reveal' (ADMIN).
+        """
+        raw = str(acc_no or "").strip()
+        if not raw:
+            return ""
+        if reveal and cls.has_permission(role, "pdpa.reveal"):
+            return raw
+        m = re.search(r"(\d[\d\-\s]{3,}\d|\d{4,})", raw)
+        if m:
+            prefix = raw[: m.start()].strip()
+            masked_num = cls.mask_bank_account(m.group(0))
+            return f"{prefix} {masked_num}".strip() if prefix else masked_num
+        return cls.mask_bank_account(raw)
 
     @staticmethod
     def format_currency(amount: float) -> str:

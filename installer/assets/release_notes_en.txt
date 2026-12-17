@@ -1,0 +1,62 @@
+========================================================================
+SPVC Smart Receipt Desktop System - Version 2.0.0
+Suphanburi Vocational College (SPVC) Finance & Tuition Receipt System
+Release Notes & Quick-Start Guide
+========================================================================
+
+1. What's New in Version 2.0.0 (Feature Summary)
+------------------------------------------------------------------------
+* Executive Financial Dashboard
+  - Real-time KPI summary cards: Today's Collection, Monthly Collection,
+    Total Cumulative Revenue, Outstanding Tuition Receivables (AR), and Collection Rate %.
+  - Instant filtering by academic term, class level, department, and date range,
+    with one-click multi-sheet Excel summary export (.xlsx).
+
+* Dual-Mode Receipt POS & Batch Class Issuance
+  - Standard Manual / Student-Lookup POS Mode: Clean 2-column form following the official
+    EX receipt layout, instant student lookup by Student ID, automatic Thai Baht text
+    conversion, and custom receipt numbering prefixes.
+  - Batch Class & Excel/CSV Import Mode: Issue receipts for an entire classroom at once
+    or import student lists from Excel/CSV (.xlsx / .csv) with one-click Auto-Fee Presets.
+  - Built-in Receipt Template Designer (MODERN / CLASSIC layouts) and optional
+    PromptPay QR Code rendering on printed receipts.
+
+* Comprehensive Student, Course & Receipt Management
+  - Course Registration Card Printing (Or-Sor-Thor. 28) with curriculum catalog.
+  - Student & Fee Catalog Management with search, filtering, and Excel/CSV import.
+  - Receipt Register & Visual Gallery: Search by Thai Buddhist Era (B.E.) or Common Era dates,
+    reprint official PDF/Word receipts, export daily collection reports, and void receipts
+    with mandatory audit reasons and automatic student balance restoration.
+
+* Enterprise Security, Auditability & Data Reliability
+  - High-performance SQLite 3 database tuned with WAL mode (ACID compliant) and optional
+    PostgreSQL client-server support.
+  - PBKDF2-HMAC-SHA256 password hashing (120,000 iterations) with Role-Based Access Control
+    (ADMIN, FINANCE, AUDITOR) and PDPA data masking.
+  - Tamper-Evident SHA-256 Hash Chain Audit Log with built-in integrity verification.
+  - Automatic database backup on application exit and safe integrity-checked restore.
+
+2. Quick-Start Guide
+------------------------------------------------------------------------
+Step 1: First-Run Setup Wizard
+  On your first launch after installation, a 3-step Setup Wizard will guide you through:
+  1) Configuring the college name, receipt book number, prefix, and starting number.
+  2) Selecting the default export folder for generated PDF, Word, and Excel files.
+  3) Setting up the administrator account (use the default "admin" account or create a custom password).
+
+Step 2: Signing In & Selecting the Cashier
+  - Sign in with your finance officer or administrator credentials.
+  - Select the active "Receiver / Cashier" name in the left navigation sidebar.
+
+Step 3: Issuing Your First Receipt
+  - Open "Issue Receipt (POS)" from the left navigation sidebar.
+  - Enter a Student ID and press Enter to populate student details (or type manually).
+  - Add fee items from the catalog or click an Auto-Fee Preset button.
+  - Click "Save & Print Receipt (.pdf)" to record the transaction and generate the receipt.
+
+3. Application Data & Backup Location
+------------------------------------------------------------------------
+* All user data, including the SQLite database (college_finance.db), configuration (config.json),
+  automated backups (backups/), and payment evidence (evidence/), is safely stored in:
+  %LocalAppData%\CollegeFinanceGodApp\
+* Upgrading or reinstalling the application preserves your existing database and receipts.

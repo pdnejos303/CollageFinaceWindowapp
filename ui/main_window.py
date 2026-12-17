@@ -1,4 +1,5 @@
 import datetime
+import inspect
 import os
 import sys
 import traceback
@@ -6,9 +7,16 @@ from tkinter import messagebox
 from typing import Any, Callable, Dict, List, Optional
 import customtkinter as ctk
 
-from core.config import backup_database, save_config
+from core.config import (
+    append_error_log,
+    backup_database,
+    get_default_term,
+    get_error_log_path,
+    save_config,
+)
 from core.database import DatabaseManager
 from core.models import UserSession
+from core.security import SecurityManager
 from exporters.webhook_exporter import FinanceWebhookDispatcher
 from ui.components import SearchableDropdown
 from ui.icon_manager import IconManager
@@ -43,11 +51,16 @@ class MainWindow:
         session: UserSession,
         config: Dict[str, Any],
         on_logout: Optional[Callable[[], None]] = None,
+        root: Optional[ctk.CTk] = None,
     ):
         self.db = db
         self.session = session
         self.config = config
         self.on_logout = on_logout
+        self._provided_root = root
+        self._owns_root = root is None
+        self._shell_frame: Optional[ctk.CTkFrame] = None
+        self._closed = False
         self.webhook = FinanceWebhookDispatcher(
             webhook_url=config.get("webhook_url", ""),
             enabled=config.get("webhook_enabled", False),
@@ -63,9 +76,13 @@ class MainWindow:
         self.lbl_user_name = None
         self.lbl_user_role = None
         self.btn_logout = None
+        self.lbl_bottom_meta: Optional[ctk.CTkLabel] = None
+        self._propagating_config_update: bool = False
         self.btn_tutorial: Optional[ctk.CTkButton] = None
         self.tutorial_manager: Optional[InteractiveTutorialManager] = None
         self._welcome_dialog: Optional[TutorialWelcomeDialog] = None
+        self._transition_curtain: Optional[Any] = None
+        self._suppress_page_repaint: bool = False
         self.sidebar_is_collapsed = False
         self.SIDEBAR_EXPANDED_WIDTH = 250
         self.SIDEBAR_COLLAPSED_WIDTH = 72
@@ -80,12 +97,36 @@ class MainWindow:
             ("gallery", "คลังภาพใบเสร็จ"),
             ("settings", "ตั้งค่าระบบ"),
         ]
+        self.TAB_PERMISSIONS: Dict[str, str] = {
+            "dashboard": "dashboard.view",
+            "pos": "students.pay",
+            "batch_pos": "students.pay",
+            "registration": "students.manage",
+            "students": "students.view",
+            "receipts": "ledger.view",
+            "gallery": "gallery.view",
+            "settings": "settings.manage",
+        }
+
+    def _has_tab_permission(self, tab_key: str) -> bool:
+        """Checks RBAC permission for accessing the given sidebar tab."""
+        req_perm = self.TAB_PERMISSIONS.get(tab_key)
+        if not req_perm:
+            return True
+        role = getattr(self.session, "role", "") if self.session is not None else ""
+        return SecurityManager.has_permission(role, req_perm)
 
     def show(self):
         ctk.set_appearance_mode("Light")
         ctk.set_default_color_theme("blue")
 
-        self.root = ctk.CTk()
+        if self._provided_root is not None:
+            self.root = self._provided_root
+            self._owns_root = False
+        else:
+            self.root = ctk.CTk()
+            self._owns_root = True
+
         # Global Error Guard: Never fail silently anywhere in the application
         self.root.report_callback_exception = self._on_tkinter_callback_exception
         sys.excepthook = self._on_tkinter_callback_exception
@@ -93,24 +134,17 @@ class MainWindow:
         self.root.title(
             f"ระบบออกใบเสร็จรับเงินค่าเทอม - {self.config.get('college_name', 'วิทยาลัยอาชีวศึกษาสุพรรณบุรี')}"
         )
-        self.root.geometry("1200x680+20+20")
+        self.root.resizable(True, True)
         self.root.minsize(1024, 620)
+        self.root.geometry("1200x680+20+20")
         self.root.configure(fg_color=AppTheme.COLOR_BG)
 
-        try:
-            self.root.state("zoomed")
-        except Exception:
-            pass
-
-        self.root.deiconify()
-        self.root.lift()
-        self.root.attributes("-topmost", True)
-        self.root.after(400, lambda: self.root.attributes("-topmost", False))
-        self.root.focus_force()
+        # Build the entire shell inside an unpacked container so nothing paints progressively
+        self._shell_frame = ctk.CTkFrame(self.root, corner_radius=0, fg_color=AppTheme.COLOR_BG)
 
         # Left Navigation Sidebar (Executive Deep Navy)
         self.sidebar = ctk.CTkFrame(
-            self.root,
+            self._shell_frame,
             width=self.SIDEBAR_EXPANDED_WIDTH,
             corner_radius=0,
             fg_color=AppTheme.COLOR_SIDEBAR,
@@ -199,6 +233,11 @@ class MainWindow:
             command=self.on_change_cashier,
         )
         self.opt_cashier.pack(fill="x")
+        if not SecurityManager.has_permission(getattr(self.session, "role", ""), "students.pay"):
+            try:
+                self.opt_cashier.configure(state="disabled")
+            except Exception:
+                pass
 
         # Subtle divider between brand/cashier header and navigation
         ctk.CTkFrame(self.sidebar, height=1, fg_color="#1E293B").pack(fill="x", padx=12, pady=(4, 4))
@@ -226,6 +265,8 @@ class MainWindow:
             self.nav_buttons[key] = btn
             if key == "registration" and not bool(self.config.get("show_course_registration", False)):
                 continue
+            if not self._has_tab_permission(key):
+                continue
             btn.pack(fill="x", padx=12, pady=3)
 
         self.refresh_nav_visibility()
@@ -238,8 +279,8 @@ class MainWindow:
 
         self.lbl_bottom_meta = ctk.CTkLabel(
             self.sidebar_bottom,
-            text=f"เล่มที่ {self.config.get('receipt_book_no', '7006')} • ภาคเรียน {self.config.get('current_semester', '1/2569')}",
-            font=(AppTheme.FONT_FAMILY, 11),
+            text=self._format_bottom_meta_text(),
+            font=(AppTheme.FONT_FAMILY, 12),
             text_color="#64748B",
         )
         self.lbl_bottom_meta.pack(side="top", pady=(0, 8))
@@ -274,7 +315,7 @@ class MainWindow:
         self.btn_exit.pack(side="top", fill="x")
 
         # Right Workspace Shell (Global Top Header + Content Area)
-        self.right_shell = ctk.CTkFrame(self.root, corner_radius=0, fg_color=AppTheme.COLOR_BG)
+        self.right_shell = ctk.CTkFrame(self._shell_frame, corner_radius=0, fg_color=AppTheme.COLOR_BG)
         self.right_shell.pack(side="right", fill="both", expand=True)
 
         self._build_top_header(self.right_shell)
@@ -282,9 +323,24 @@ class MainWindow:
         # Main Workspace Area (generous breathing room)
         self.content_area = ctk.CTkFrame(self.right_shell, corner_radius=0, fg_color=AppTheme.COLOR_BG)
         self.content_area.pack(side="top", fill="both", expand=True, padx=24, pady=20)
+        self.content_area.grid_rowconfigure(0, weight=1)
+        self.content_area.grid_columnconfigure(0, weight=1)
+        self.content_area._grid_configured = True
 
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.switch_tab("dashboard")
+        self._shell_frame.pack(fill="both", expand=True)
+        try:
+            self.root.attributes("-alpha", 1.0)
+        except Exception:
+            pass
+        try:
+            self.root.state("zoomed")
+        except Exception:
+            pass
+        self.ensure_page_ready()
+        self.root.lift()
+        self.root.focus_force()
         if not self.config.get("tutorial_completed", False):
             self.root.after(450, self._maybe_show_tutorial_welcome)
         self.root.mainloop()
@@ -298,28 +354,117 @@ class MainWindow:
         except Exception:
             return False
 
-    def refresh_nav_visibility(self):
-        """Shows or hides optional navigation items like course registration based on config."""
-        show_reg = bool(self.config.get("show_course_registration", False))
-        btn_reg = self.nav_buttons.get("registration")
-        if not btn_reg:
-            return
+    def _format_bottom_meta_text(self) -> str:
+        """Formats the bottom-left sidebar badge text from current config."""
+        book_no = self.config.get("receipt_book_no") or "7006"
+        semester = self.config.get("current_semester") or get_default_term()
+        return f"เล่มที่ {book_no} • ภาคเรียน {semester}"
 
-        is_packed = self.is_button_packed(btn_reg)
-        if show_reg:
-            if not is_packed:
-                btn_stu = self.nav_buttons.get("students")
-                pad = 8 if self.sidebar_is_collapsed else 12
-                if btn_stu and self.is_button_packed(btn_stu):
-                    btn_reg.pack(fill="x", padx=pad, pady=3, before=btn_stu)
-                else:
-                    btn_reg.pack(fill="x", padx=pad, pady=3)
-        else:
-            if is_packed:
-                btn_reg.pack_forget()
-            if self.current_tab_key == "registration":
-                self.switch_tab("dashboard")
-            self._discard_cached_view("registration")
+    def _refresh_bottom_meta(self) -> None:
+        """Updates the sidebar book/term badge and window title from current config."""
+        lbl = getattr(self, "lbl_bottom_meta", None)
+        if lbl is not None:
+            exists = True
+            if hasattr(lbl, "winfo_exists"):
+                try:
+                    exists = bool(lbl.winfo_exists())
+                except Exception:
+                    exists = False
+            if exists:
+                try:
+                    lbl.configure(text=self._format_bottom_meta_text())
+                except Exception:
+                    pass
+
+        root = getattr(self, "root", None)
+        if root is not None:
+            exists = True
+            if hasattr(root, "winfo_exists"):
+                try:
+                    exists = bool(root.winfo_exists())
+                except Exception:
+                    exists = False
+            if exists:
+                try:
+                    root.title(
+                        f"ระบบออกใบเสร็จรับเงินค่าเทอม - {self.config.get('college_name', 'วิทยาลัยอาชีวศึกษาสุพรรณบุรี')}"
+                    )
+                except Exception:
+                    pass
+
+    @staticmethod
+    def _accepts_kwarg(target_cls: Any, kwarg_name: str) -> bool:
+        """Returns True if target_cls.__init__ accepts kwarg_name or **kwargs."""
+        try:
+            sig = inspect.signature(target_cls.__init__)
+        except (TypeError, ValueError):
+            return False
+        for param in sig.parameters.values():
+            if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == kwarg_name:
+                return True
+        return False
+
+    def on_config_updated(self):
+        """Propagates config/term updates live to navigation, sidebar badge, and all cached/open views."""
+        if getattr(self, "_propagating_config_update", False):
+            return
+        self._propagating_config_update = True
+        try:
+            self.refresh_nav_visibility()
+            self._refresh_bottom_meta()
+
+            seen_ids = set()
+            views_to_notify: List[Any] = []
+            for view in list(self._view_cache.values()):
+                if view is not None and id(view) not in seen_ids:
+                    seen_ids.add(id(view))
+                    views_to_notify.append(view)
+            if self.current_view is not None and id(self.current_view) not in seen_ids:
+                views_to_notify.append(self.current_view)
+
+            for view in views_to_notify:
+                if hasattr(view, "winfo_exists"):
+                    try:
+                        if not view.winfo_exists():
+                            continue
+                    except Exception:
+                        continue
+                hook = getattr(view, "on_config_updated", None)
+                if callable(hook):
+                    try:
+                        hook()
+                    except Exception:
+                        pass
+        finally:
+            self._propagating_config_update = False
+
+    def refresh_nav_visibility(self):
+        """Shows or hides navigation items based on RBAC permissions and config."""
+        show_reg = bool(self.config.get("show_course_registration", False))
+        pad = 8 if self.sidebar_is_collapsed else 12
+
+        for key, _label in self.nav_items_config:
+            btn = self.nav_buttons.get(key)
+            if not btn:
+                continue
+            allowed = self._has_tab_permission(key) and (key != "registration" or show_reg)
+            is_packed = self.is_button_packed(btn)
+            if allowed:
+                if not is_packed:
+                    if key == "registration":
+                        btn_stu = self.nav_buttons.get("students")
+                        if btn_stu and self.is_button_packed(btn_stu):
+                            btn.pack(fill="x", padx=pad, pady=3, before=btn_stu)
+                        else:
+                            btn.pack(fill="x", padx=pad, pady=3)
+                    else:
+                        btn.pack(fill="x", padx=pad, pady=3)
+            else:
+                if is_packed:
+                    btn.pack_forget()
+                if self.current_tab_key == key and key != "dashboard":
+                    self.switch_tab("dashboard")
+                self._discard_cached_view(key)
 
     def toggle_sidebar(self):
         """Toggles the navigation sidebar between Expanded (275px) and Collapsed (72px) modes."""
@@ -358,7 +503,7 @@ class MainWindow:
             self.user_box.pack(fill="x", pady=(12, 0))
             self.lbl_bottom_meta.pack(
                 side="top",
-                pady=(0, 6),
+                pady=(0, 8),
                 before=self.btn_tutorial if self.btn_tutorial is not None else self.btn_exit,
             )
             if self.btn_tutorial is not None:
@@ -444,14 +589,20 @@ class MainWindow:
         )
         self.lbl_user_name.pack(side="left", padx=(0, 8), pady=12)
 
+        role_colors = {
+            "ADMIN": ("#EFF6FF", AppTheme.COLOR_PRIMARY_BLUE),
+            "FINANCE": ("#ECFDF5", "#047857"),
+            "AUDITOR": ("#FEF3C7", "#B45309"),
+        }
+        badge_bg, badge_fg = role_colors.get(role_text, ("#EFF6FF", AppTheme.COLOR_PRIMARY_BLUE))
         self.lbl_user_role = ctk.CTkLabel(
             right_box,
             text=role_text,
             height=24,
             corner_radius=6,
-            fg_color="#EFF6FF",
-            text_color=AppTheme.COLOR_PRIMARY_BLUE,
-            font=(AppTheme.FONT_FAMILY, 11, "bold"),
+            fg_color=badge_bg,
+            text_color=badge_fg,
+            font=(AppTheme.FONT_FAMILY, 12, "bold"),
             padx=10,
         )
         self.lbl_user_role.pack(side="left", padx=(0, 14), pady=12)
@@ -506,22 +657,58 @@ class MainWindow:
                 self.content_area, self.db, self.session, self.config, on_navigate=self.switch_tab
             )
         if tab_key == "pos":
+            pos_kwargs: Dict[str, Any] = {
+                "on_navigate": self.navigate_to,
+                "on_open_in_gallery": self.open_receipt_in_gallery,
+            }
+            if self._accepts_kwarg(SmartReceiptPOSView, "on_config_updated"):
+                pos_kwargs["on_config_updated"] = self.on_config_updated
             return SmartReceiptPOSView(
-                self.content_area, self.db, self.session, self.config, self.webhook, on_navigate=self.switch_tab
+                self.content_area,
+                self.db,
+                self.session,
+                self.config,
+                self.webhook,
+                **pos_kwargs,
             )
         if tab_key == "batch_pos":
             return BatchClassReceiptView(
-                self.content_area, self.db, self.session, self.config, on_navigate=self.switch_tab
+                self.content_area,
+                self.db,
+                self.session,
+                self.config,
+                on_navigate=self.switch_tab,
+                on_open_in_gallery=self.open_receipt_in_gallery,
             )
         if tab_key == "registration":
-            return CourseRegistrationView(self.content_area, self.db, self.session, self.config)
+            reg_kwargs: Dict[str, Any] = {}
+            if self._accepts_kwarg(CourseRegistrationView, "on_navigate"):
+                reg_kwargs["on_navigate"] = self.navigate_to
+            return CourseRegistrationView(self.content_area, self.db, self.session, self.config, **reg_kwargs)
         if tab_key == "students":
-            return StudentAndFeeCatalogView(self.content_area, self.db, self.session, self.config)
+            stu_kwargs: Dict[str, Any] = {}
+            if self._accepts_kwarg(StudentAndFeeCatalogView, "on_config_updated"):
+                stu_kwargs["on_config_updated"] = self.on_config_updated
+            if self._accepts_kwarg(StudentAndFeeCatalogView, "on_navigate"):
+                stu_kwargs["on_navigate"] = self.navigate_to
+            return StudentAndFeeCatalogView(self.content_area, self.db, self.session, self.config, **stu_kwargs)
         if tab_key == "receipts":
-            return ReceiptRegisterView(self.content_area, self.db, self.session, self.config)
+            return ReceiptRegisterView(
+                self.content_area,
+                self.db,
+                self.session,
+                self.config,
+                on_navigate=self.switch_tab,
+                on_open_in_gallery=self.open_receipt_in_gallery,
+            )
         if tab_key == "gallery":
             return ReceiptGalleryView(
-                self.content_area, self.db, self.session, self.config, on_navigate=self.switch_tab
+                self.content_area,
+                self.db,
+                self.session,
+                self.config,
+                on_navigate=self.switch_tab,
+                on_open_in_history=self.open_receipt_in_history,
             )
         if tab_key == "settings":
             return SettingsAndBackupView(
@@ -530,7 +717,7 @@ class MainWindow:
                 self.session,
                 self.config,
                 webhook=self.webhook,
-                on_config_updated=self.refresh_nav_visibility,
+                on_config_updated=self.on_config_updated,
             )
         return None
 
@@ -552,6 +739,36 @@ class MainWindow:
                 image=IconManager.get_icon(tab_key, state="normal", size=icon_size),
             )
 
+    def ensure_page_ready(self, view: Optional[Any] = None) -> bool:
+        """
+        Ensures the given (or current) view has finished computing its layout, geometry,
+        and painting before being revealed to the user. Safe to call from both normal
+        navigation and the interactive tutorial overlay.
+        """
+        from ui.tutorial_overlay import flush_ui_rendering
+
+        target = view if view is not None else self.current_view
+        widgets = [
+            w
+            for w in (target, getattr(self, "content_area", None), getattr(self, "root", None))
+            if w is not None
+        ]
+        for _pass in range(2):
+            for widget in widgets:
+                try:
+                    if widget.winfo_exists():
+                        widget.update_idletasks()
+                except Exception:
+                    pass
+        if widgets:
+            flush_ui_rendering(*widgets, repaint=not getattr(self, "_suppress_page_repaint", False))
+        if target is None:
+            return False
+        try:
+            return bool(target.winfo_exists())
+        except Exception:
+            return False
+
     def switch_tab(self, tab_key: str):
         if tab_key == "registration" and not self.config.get("show_course_registration", False):
             self._discard_cached_view("registration")
@@ -559,57 +776,221 @@ class MainWindow:
                 self.switch_tab("dashboard")
             return
 
+        if not self._has_tab_permission(tab_key):
+            role_label = (getattr(self.session, "role", "") or "STAFF").strip().upper()
+            tab_title = self._get_tab_title(tab_key)
+            try:
+                messagebox.showwarning(
+                    "ไม่มีสิทธิ์เข้าถึงเมนูนี้",
+                    f"สิทธิ์ผู้ใช้งานปัจจุบัน ({role_label}) ไม่มีสิทธิ์เข้าถึงหน้า '{tab_title}'",
+                    parent=getattr(self, "root", None),
+                )
+            except Exception:
+                pass
+            if tab_key != "dashboard" and (self.current_tab_key != "dashboard" or self.current_view is None):
+                if self._has_tab_permission("dashboard"):
+                    self.switch_tab("dashboard")
+            return
+
         if tab_key == self.current_tab_key and self.current_view is not None:
             return
 
-        prev_key = self.current_tab_key
-        self.current_tab_key = tab_key
-        if prev_key != tab_key:
-            self._set_nav_button_active(prev_key, active=False)
-        self._set_nav_button_active(tab_key, active=True)
-
-        if self.current_view is not None:
-            self.current_view.pack_forget()
-
-        view = self._view_cache.get(tab_key)
-        is_cached = False
-        if view is not None:
+        # Dismiss any open SearchableDropdown popup before switching views
+        active_dd = SearchableDropdown._active_dropdown
+        if active_dd is not None:
             try:
-                is_cached = bool(view.winfo_exists())
+                active_dd._commit_or_restore_and_close()
             except Exception:
-                is_cached = False
+                try:
+                    active_dd._close_popup()
+                except Exception:
+                    pass
 
-        if is_cached and view is not None:
-            if hasattr(view, "on_show"):
-                view.on_show()
-        else:
-            view = self._create_view(tab_key)
-            if view is not None:
-                self._view_cache[tab_key] = view
+        from ui.tutorial_overlay import WindowTransitionCurtain, freeze_window_redraw
 
-        self.current_view = view
-        if self.current_view is not None:
-            self.current_view.pack(fill="both", expand=True)
+        prev_key = self.current_tab_key
+        old_view = self.current_view
+        freeze_target = self._shell_frame if self._shell_frame is not None else getattr(self, "right_shell", None)
 
-        if self.lbl_header_title is not None:
+        if self._transition_curtain is None and getattr(self, "root", None) is not None:
             try:
-                if self.lbl_header_title.winfo_exists():
-                    self.lbl_header_title.configure(text=self._get_tab_title(tab_key))
+                self._transition_curtain = WindowTransitionCurtain(self.root)
+            except Exception:
+                self._transition_curtain = None
+
+        curtain = self._transition_curtain
+        curtain_cm = curtain.atomic_transition() if curtain is not None else None
+
+        if curtain_cm is not None:
+            curtain_cm.__enter__()
+        try:
+            with freeze_window_redraw(freeze_target) as is_frozen:
+                self.current_tab_key = tab_key
+                if prev_key != tab_key:
+                    self._set_nav_button_active(prev_key, active=False)
+                self._set_nav_button_active(tab_key, active=True)
+
+                view = self._view_cache.get(tab_key)
+                is_cached = False
+                if view is not None:
+                    try:
+                        is_cached = bool(view.winfo_exists())
+                    except Exception:
+                        is_cached = False
+
+                if not is_cached or view is None:
+                    view = self._create_view(tab_key)
+                    if view is not None:
+                        self._view_cache[tab_key] = view
+
+                if self.content_area is not None and not getattr(self.content_area, "_grid_configured", False):
+                    self.content_area.grid_rowconfigure(0, weight=1)
+                    self.content_area.grid_columnconfigure(0, weight=1)
+                    self.content_area._grid_configured = True
+
+                if old_view is not None and old_view is not view:
+                    if hasattr(old_view, "on_hide"):
+                        try:
+                            old_view.on_hide()
+                        except Exception:
+                            pass
+
+                self.current_view = view
+                if self.lbl_header_title is not None:
+                    try:
+                        if self.lbl_header_title.winfo_exists():
+                            self.lbl_header_title.configure(text=self._get_tab_title(tab_key))
+                    except Exception:
+                        pass
+
+                if self.current_view is not None:
+                    if self.current_view.winfo_manager() != "grid":
+                        self.current_view.grid(row=0, column=0, sticky="nsew")
+                    if old_view is not None and old_view is not self.current_view:
+                        try:
+                            self.current_view.lower(old_view)
+                        except Exception:
+                            try:
+                                self.current_view.lower()
+                            except Exception:
+                                pass
+
+                    if is_cached and hasattr(self.current_view, "on_show"):
+                        self.current_view.on_show()
+
+                    # Settle layout, scrollable canvases, and deferred card/thumbnail batches
+                    # BEFORE raising and BEFORE unfreezing redraw so widgets never paint live.
+                    prev_suppress = getattr(self, "_suppress_page_repaint", False)
+                    self._suppress_page_repaint = is_frozen
+                    try:
+                        self.ensure_page_ready(self.current_view)
+                    finally:
+                        self._suppress_page_repaint = prev_suppress
+
+                    self.current_view.tkraise()
+                    if old_view is not None and old_view is not self.current_view:
+                        try:
+                            if old_view.winfo_exists() and old_view.winfo_manager() == "grid":
+                                old_view.grid_remove()
+                        except Exception:
+                            pass
+
+            # Finish painting the entire new page into root's DWM surface WHILE the snapshot
+            # curtain is still covering root, so withdrawing the curtain reveals it atomically.
+            if self.current_view is not None:
+                self.ensure_page_ready(self.current_view)
+        finally:
+            if curtain_cm is not None:
+                curtain_cm.__exit__(None, None, None)
+
+    def navigate_to(self, target: str) -> None:
+        """
+        Rich navigation helper supporting deep-link targets such as:
+        - 'settings:fees' (switches to Settings -> Fee Catalog / Credits tab)
+        - 'registration:<student_code>' (enables registration tab if hidden and focuses student)
+        - any standard tab key ('students', 'pos', 'batch_pos', 'registration', etc.)
+        """
+        raw = str(target or "").strip()
+        if not raw:
+            return
+        if ":" in raw:
+            tab_key, sub_arg = raw.split(":", 1)
+            tab_key = tab_key.strip()
+            sub_arg = sub_arg.strip()
+        else:
+            tab_key, sub_arg = raw, ""
+
+        if tab_key == "registration" and not self.config.get("show_course_registration", False):
+            self.config["show_course_registration"] = True
+            try:
+                save_config(self.config)
             except Exception:
                 pass
+            self.refresh_nav_visibility()
+
+        self.switch_tab(tab_key)
+        view = self._view_cache.get(tab_key) or self.current_view
+        if tab_key == "settings" and sub_arg and view is not None and hasattr(view, "switch_settings_tab"):
+            try:
+                view.switch_settings_tab(sub_arg)
+            except Exception:
+                pass
+        elif tab_key == "registration" and sub_arg and view is not None and hasattr(view, "focus_student"):
+            try:
+                view.focus_student(sub_arg)
+            except Exception:
+                pass
+        elif tab_key == "pos" and sub_arg in ("normal", "batch") and view is not None and hasattr(view, "set_mode"):
+            try:
+                view.set_mode(sub_arg)
+            except Exception:
+                pass
+
+    def open_receipt_in_gallery(
+        self,
+        receipt_no: str,
+        file_path: Optional[str] = None,
+        auto_generate: bool = True,
+    ) -> bool:
+        """Switches to the Receipt Gallery tab and focuses/previews the requested receipt."""
+        self.switch_tab("gallery")
+        gallery_view = self._view_cache.get("gallery")
+        if gallery_view is None and self.current_tab_key == "gallery":
+            gallery_view = self.current_view
+        if gallery_view is None or not hasattr(gallery_view, "focus_receipt"):
+            return False
+        focused = bool(
+            gallery_view.focus_receipt(
+                receipt_no,
+                file_path=file_path,
+                auto_generate=auto_generate,
+            )
+        )
+        self.ensure_page_ready(gallery_view)
+        return focused
+
+    def open_receipt_in_history(self, receipt_no: str) -> bool:
+        """Switches to the Receipt History tab and focuses/selects the requested receipt."""
+        self.switch_tab("receipts")
+        history_view = self._view_cache.get("receipts")
+        if history_view is None and self.current_tab_key == "receipts":
+            history_view = self.current_view
+        if history_view is None or not hasattr(history_view, "focus_receipt"):
+            return False
+        focused = bool(history_view.focus_receipt(receipt_no))
+        self.ensure_page_ready(history_view)
+        return focused
 
     def _on_tkinter_callback_exception(self, exc_type, exc_val, exc_tb):
         """Global error catcher: Logs full stacktrace and displays informative popup to ensure no silent crashes."""
         tb_text = "".join(traceback.format_exception(exc_type, exc_val, exc_tb))
         now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-        # Write to persistent error log file in data/error_log.txt
-        log_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data")
-        os.makedirs(log_dir, exist_ok=True)
-        log_file = os.path.join(log_dir, "error_log.txt")
+        # Write to persistent error log in <app data dir>/data/error_log.txt (writable when installed)
+        log_file = "error_log.txt"
         try:
-            with open(log_file, "a", encoding="utf-8") as f:
-                f.write(f"\n{'='*75}\n[{now_str}] UNHANDLED APPLICATION ERROR:\n{tb_text}\n{'='*75}\n")
+            log_file = get_error_log_path()
+            append_error_log(f"\n{'='*75}\n[{now_str}] UNHANDLED APPLICATION ERROR:\n{tb_text}\n{'='*75}\n")
         except Exception:
             pass
 
@@ -652,7 +1033,7 @@ class MainWindow:
         return [
             key
             for key, _label in self.nav_items_config
-            if key != "registration" or show_reg
+            if (key != "registration" or show_reg) and self._has_tab_permission(key)
         ]
 
     def _save_tutorial_completed(self) -> None:
@@ -670,6 +1051,8 @@ class MainWindow:
 
     def _maybe_show_tutorial_welcome(self) -> None:
         """Shows the first-launch welcome modal if tutorial has not been completed."""
+        if getattr(self, "_closed", False):
+            return
         if not self.config.get("tutorial_completed", False):
             self.show_tutorial_welcome()
 
@@ -729,6 +1112,7 @@ class MainWindow:
             on_complete=self._save_tutorial_completed,
             on_skip=self._save_tutorial_completed,
             widget_resolver=self._resolve_tutorial_widget,
+            page_ready_callback=self.ensure_page_ready,
         )
         return self.tutorial_manager.start()
 
@@ -742,14 +1126,43 @@ class MainWindow:
         self.on_close()
 
     def on_close(self):
+        self._closed = True
+        if self._welcome_dialog is not None:
+            try:
+                if self._welcome_dialog.winfo_exists():
+                    self._welcome_dialog.destroy()
+            except Exception:
+                pass
+            self._welcome_dialog = None
         if self.tutorial_manager is not None:
             try:
                 self.tutorial_manager.stop()
             except Exception:
                 pass
+        if self._transition_curtain is not None:
+            try:
+                self._transition_curtain.destroy()
+            except Exception:
+                pass
+            self._transition_curtain = None
         if self.config.get("auto_backup_on_exit", True):
             try:
                 backup_database(self.db.db_path)
             except Exception:
                 pass
-        self.root.destroy()
+        if self._owns_root:
+            self.root.destroy()
+        else:
+            if self._shell_frame is not None:
+                try:
+                    if self._shell_frame.winfo_exists():
+                        self._shell_frame.destroy()
+                except Exception:
+                    pass
+                self._shell_frame = None
+            self._view_cache.clear()
+            self.current_view = None
+            try:
+                self.root.quit()
+            except Exception:
+                pass

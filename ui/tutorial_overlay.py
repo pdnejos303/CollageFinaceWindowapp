@@ -10,14 +10,542 @@ Provides:
   widget highlighting, and completion/skip state.
 """
 
+from contextlib import contextmanager
+import _tkinter
+import ctypes
+from ctypes import wintypes as _wt
 from dataclasses import dataclass
 import inspect
+import sys
 import tkinter as tk
-from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 import customtkinter as ctk
 
 from ui.icon_manager import IconManager
+from ui.notifications import SafeToplevelMixin
 from ui.theme import AppTheme
+
+
+_TCL_WINDOW_AND_IDLE_FLAGS: int = (
+    _tkinter.DONT_WAIT | _tkinter.WINDOW_EVENTS | _tkinter.IDLE_EVENTS
+)
+
+_WM_SETREDRAW: int = 0x000B
+_GWL_EXSTYLE: int = -20
+_WS_EX_NOACTIVATE: int = 0x08000000
+_PW_RENDERFULLCONTENT: int = 0x00000002
+_SRCCOPY: int = 0x00CC0020
+_RDW_INVALIDATE: int = 0x0001
+_RDW_ERASE: int = 0x0004
+_RDW_ALLCHILDREN: int = 0x0080
+_RDW_UPDATENOW: int = 0x0100
+_RDW_ERASENOW: int = 0x0200
+_RDW_FRAME: int = 0x0400
+_RDW_FULL_PAINT: int = _RDW_INVALIDATE | _RDW_ERASE | _RDW_ALLCHILDREN | _RDW_UPDATENOW | _RDW_ERASENOW
+_RDW_REVEAL_PAINT: int = _RDW_INVALIDATE | _RDW_ERASE | _RDW_FRAME | _RDW_ALLCHILDREN | _RDW_UPDATENOW
+
+
+class _BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [
+        ("biSize", _wt.DWORD),
+        ("biWidth", _wt.LONG),
+        ("biHeight", _wt.LONG),
+        ("biPlanes", _wt.WORD),
+        ("biBitCount", _wt.WORD),
+        ("biCompression", _wt.DWORD),
+        ("biSizeImage", _wt.DWORD),
+        ("biXPelsPerMeter", _wt.LONG),
+        ("biYPelsPerMeter", _wt.LONG),
+        ("biClrUsed", _wt.DWORD),
+        ("biClrImportant", _wt.DWORD),
+    ]
+
+
+def _capture_widget_client_image(widget: tk.Misc) -> Optional[Any]:
+    """
+    Captures the exact currently-rendered client area of a Win32 Tk window into a PIL RGB
+    Image using PrintWindow(PW_RENDERFULLCONTENT) with BitBlt fallback (~2-5 ms).
+    """
+    if sys.platform != "win32" or not isinstance(widget, tk.Misc):
+        return None
+    try:
+        from PIL import Image
+    except Exception:
+        return None
+
+    try:
+        if not widget.winfo_exists() or not widget.winfo_viewable():
+            return None
+        hwnd = int(widget.winfo_id())
+        if not hwnd:
+            return None
+    except Exception:
+        return None
+
+    user32 = ctypes.windll.user32
+    gdi32 = ctypes.windll.gdi32
+    rect = _wt.RECT()
+    if not user32.GetClientRect(hwnd, ctypes.byref(rect)):
+        return None
+    w = int(rect.right - rect.left)
+    h = int(rect.bottom - rect.top)
+    if w <= 1 or h <= 1:
+        return None
+
+    hdc_win = user32.GetDC(hwnd)
+    if not hdc_win:
+        return None
+    hdc_mem = 0
+    hbmp = 0
+    old_bmp = 0
+    try:
+        hdc_mem = gdi32.CreateCompatibleDC(hdc_win)
+        if not hdc_mem:
+            return None
+        hbmp = gdi32.CreateCompatibleBitmap(hdc_win, w, h)
+        if not hbmp:
+            return None
+        old_bmp = gdi32.SelectObject(hdc_mem, hbmp)
+
+        ok = bool(user32.PrintWindow(hwnd, hdc_mem, _PW_RENDERFULLCONTENT))
+        if not ok:
+            ok = bool(gdi32.BitBlt(hdc_mem, 0, 0, w, h, hdc_win, 0, 0, _SRCCOPY))
+        if not ok:
+            return None
+
+        bmi = _BITMAPINFOHEADER()
+        bmi.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
+        bmi.biWidth = w
+        bmi.biHeight = -h  # top-down DIB
+        bmi.biPlanes = 1
+        bmi.biBitCount = 32
+        bmi.biCompression = 0  # BI_RGB
+        buf = ctypes.create_string_buffer(w * h * 4)
+        lines = gdi32.GetDIBits(hdc_mem, hbmp, 0, h, buf, ctypes.byref(bmi), 0)
+        if not lines:
+            return None
+        return Image.frombuffer("RGB", (w, h), buf, "raw", "BGRX", 0, 1).copy()
+    except Exception:
+        return None
+    finally:
+        try:
+            if old_bmp and hdc_mem:
+                gdi32.SelectObject(hdc_mem, old_bmp)
+            if hbmp:
+                gdi32.DeleteObject(hbmp)
+            if hdc_mem:
+                gdi32.DeleteDC(hdc_mem)
+            if hdc_win:
+                user32.ReleaseDC(hwnd, hdc_win)
+        except Exception:
+            pass
+
+
+class WindowTransitionCurtain:
+    """
+    Double-buffered Win32 DWM snapshot curtain for atomic page switching.
+
+    Before a heavy view switch begins, captures a pixel-perfect snapshot of the current
+    window client area and displays it in a borderless, non-activating transient Toplevel
+    covering the root window. While the curtain is up, the underlying root window creates,
+    lays out, and completely paints the new view into its own DWM off-screen surface.
+    Only after painting + GdiFlush + DwmFlush finish does the curtain withdraw, revealing
+    the completed new page in a single atomic VSync frame with zero live widget popping.
+    """
+
+    def __init__(self, root: tk.Misc):
+        self._root = root
+        self._cover: Optional[tk.Toplevel] = None
+        self._label: Optional[tk.Label] = None
+        self._photo: Optional[Any] = None
+        self._depth: int = 0
+        self._active: bool = False
+
+    def _ensure_cover(self) -> Optional[tk.Toplevel]:
+        if self._cover is not None:
+            try:
+                if self._cover.winfo_exists():
+                    return self._cover
+            except Exception:
+                pass
+            self._cover = None
+            self._label = None
+
+        try:
+            cover = tk.Toplevel(self._root)
+            cover.withdraw()
+            cover.overrideredirect(True)
+            try:
+                cover.transient(self._root)
+            except Exception:
+                pass
+            lbl = tk.Label(cover, bd=0, highlightthickness=0, bg=AppTheme.COLOR_BG)
+            lbl.pack(fill="both", expand=True)
+            cover.update_idletasks()
+            if sys.platform == "win32":
+                try:
+                    user32 = ctypes.windll.user32
+                    cid = int(cover.winfo_id())
+                    top_cid = user32.GetParent(cid) or cid
+                    ex = user32.GetWindowLongW(top_cid, _GWL_EXSTYLE)
+                    user32.SetWindowLongW(top_cid, _GWL_EXSTYLE, ex | _WS_EX_NOACTIVATE)
+                except Exception:
+                    pass
+            self._cover = cover
+            self._label = lbl
+            return cover
+        except Exception:
+            return None
+
+    def show(self) -> bool:
+        """Captures the current window frame and covers it atomically."""
+        if sys.platform != "win32" or not isinstance(self._root, tk.Misc):
+            return False
+        try:
+            if not self._root.winfo_exists() or not self._root.winfo_viewable():
+                return False
+            rw = int(self._root.winfo_width())
+            rh = int(self._root.winfo_height())
+            rx = int(self._root.winfo_rootx())
+            ry = int(self._root.winfo_rooty())
+            if rw <= 20 or rh <= 20:
+                return False
+        except Exception:
+            return False
+
+        try:
+            from PIL import Image, ImageTk
+        except Exception:
+            return False
+
+        img = _capture_widget_client_image(self._root)
+        if img is None:
+            return False
+
+        cover = self._ensure_cover()
+        if cover is None or self._label is None:
+            return False
+
+        try:
+            if img.size != (rw, rh):
+                img = img.resize((rw, rh), Image.NEAREST)
+            self._photo = ImageTk.PhotoImage(img, master=cover)
+            self._label.configure(image=self._photo)
+            cover.geometry(f"{rw}x{rh}+{rx}+{ry}")
+            cover.deiconify()
+            cover.lift(self._root)
+            cover.update_idletasks()
+            _win32_redraw_hwnd(cover, _RDW_FULL_PAINT)
+            _pump_tcl_window_and_idle_events(cover, max_events=120)
+            ctypes.windll.gdi32.GdiFlush()
+            ctypes.windll.dwmapi.DwmFlush()
+            self._active = True
+            return True
+        except Exception:
+            try:
+                cover.withdraw()
+            except Exception:
+                pass
+            self._active = False
+            return False
+
+    def hide(self) -> None:
+        """Withdraws the snapshot curtain after the underlying root has finished painting."""
+        if not self._active:
+            return
+        self._active = False
+        if self._cover is not None:
+            try:
+                if self._cover.winfo_exists():
+                    self._cover.withdraw()
+                    if sys.platform == "win32":
+                        ctypes.windll.gdi32.GdiFlush()
+                        ctypes.windll.dwmapi.DwmFlush()
+            except Exception:
+                pass
+
+    @contextmanager
+    def atomic_transition(self) -> Iterator[bool]:
+        """Context manager wrapping a UI transition behind the frozen snapshot curtain."""
+        self._depth += 1
+        shown = False
+        if self._depth == 1:
+            shown = self.show()
+        try:
+            yield shown or self._active
+        finally:
+            self._depth = max(0, self._depth - 1)
+            if self._depth == 0:
+                self.hide()
+
+    def destroy(self) -> None:
+        self._depth = 0
+        self._active = False
+        self._photo = None
+        if self._cover is not None:
+            try:
+                if self._cover.winfo_exists():
+                    self._cover.destroy()
+            except Exception:
+                pass
+            self._cover = None
+            self._label = None
+
+
+@contextmanager
+def freeze_window_redraw(widget: Optional[Any]) -> Iterator[bool]:
+    """
+    Temporarily suspends Win32 painting (WM_SETREDRAW=0) on a viewable child container
+    while its child views are created, swapped, and laid out, then reveals the finished
+    result in a single paint pass on exit.
+
+    No-op (yields False) on non-Windows platforms or when the widget is not viewable.
+    """
+    if sys.platform != "win32" or not isinstance(widget, tk.Misc):
+        yield False
+        return
+
+    hwnd = 0
+    try:
+        if widget.winfo_exists() and widget.winfo_viewable():
+            hwnd = int(widget.winfo_id())
+    except Exception:
+        hwnd = 0
+
+    if not hwnd:
+        yield False
+        return
+
+    user32 = ctypes.windll.user32
+    frozen = False
+    try:
+        user32.SendMessageW(hwnd, _WM_SETREDRAW, 0, 0)
+        frozen = True
+    except Exception:
+        frozen = False
+
+    try:
+        yield frozen
+    finally:
+        if frozen:
+            try:
+                user32.SendMessageW(hwnd, _WM_SETREDRAW, 1, 0)
+                user32.RedrawWindow(hwnd, None, None, _RDW_REVEAL_PAINT)
+            except Exception:
+                pass
+            try:
+                if widget.winfo_exists():
+                    top = widget.winfo_toplevel()
+                    _pump_tcl_window_and_idle_events(top)
+                    widget.update_idletasks()
+            except Exception:
+                pass
+            try:
+                ctypes.windll.gdi32.GdiFlush()
+            except Exception:
+                pass
+            try:
+                top = widget.winfo_toplevel()
+                if top.winfo_exists() and top.winfo_viewable():
+                    ctypes.windll.dwmapi.DwmFlush()
+            except Exception:
+                pass
+
+
+def _pump_tcl_window_and_idle_events(widget: Optional[Any] = None, max_events: int = 600) -> None:
+    """
+    Pumps pending Tcl window events (<Configure>, <Map>, <Expose>, WM_PAINT) and idle
+    callbacks (DisplayCanvas, geometry managers) via _tkinter.dooneevent without firing
+    unrelated after() timers. When the toplevel is unviewable (e.g. withdrawn in tests),
+    only idle events are pumped so OS focus-loss messages are not triggered needlessly.
+    """
+    if widget is not None:
+        tk_app = getattr(widget, "tk", None)
+        if tk_app is not None and hasattr(tk_app, "dooneevent"):
+            flags = _TCL_WINDOW_AND_IDLE_FLAGS
+            try:
+                top = widget.winfo_toplevel()
+                if not top.winfo_viewable():
+                    flags = _tkinter.DONT_WAIT | _tkinter.IDLE_EVENTS
+            except Exception:
+                pass
+            try:
+                count = 0
+                while count < max_events and tk_app.dooneevent(flags):
+                    count += 1
+                return
+            except Exception:
+                pass
+        try:
+            if hasattr(widget, "update_idletasks"):
+                widget.update_idletasks()
+        except Exception:
+            pass
+
+
+def _win32_redraw_hwnd(widget: Any, flags: int = _RDW_FULL_PAINT) -> None:
+    if sys.platform != "win32" or not isinstance(widget, tk.Misc):
+        return
+    try:
+        if not widget.winfo_exists() or not widget.winfo_viewable():
+            return
+        hwnd = int(widget.winfo_id())
+        if hwnd:
+            ctypes.windll.user32.RedrawWindow(hwnd, None, None, flags)
+    except Exception:
+        pass
+
+
+def _sync_scrollable_and_deferred_views(root_widget: Any) -> None:
+    """
+    Ensures CTkScrollableFrame inner windows match their canvas widths and flushes
+    any immediate deferred view batches (such as ReceiptGalleryView cards/previews)
+    so layout and visuals settle completely before measurement or capture.
+    """
+    if not isinstance(root_widget, tk.Misc):
+        return
+    queue: List[Any] = [root_widget]
+    visited = set()
+    while queue:
+        w = queue.pop(0)
+        w_id = id(w)
+        if w_id in visited:
+            continue
+        visited.add(w_id)
+        try:
+            if not isinstance(w, tk.Misc) or not w.winfo_exists():
+                continue
+        except Exception:
+            continue
+
+        # Flush ReceiptGalleryView pending initial card/thumb/preview jobs
+        try:
+            if getattr(w, "_pending_cards", None) and hasattr(w, "_render_card_batch"):
+                card_job = getattr(w, "_card_after_id", None)
+                if card_job is not None:
+                    try:
+                        w.after_cancel(card_job)
+                    except Exception:
+                        pass
+                    w._card_after_id = None
+                while getattr(w, "_pending_cards", None):
+                    w._render_card_batch()
+            if getattr(w, "_thumb_labels", None) and hasattr(w, "_load_thumb_batch"):
+                thumb_job = getattr(w, "_thumb_after_id", None)
+                if thumb_job is not None:
+                    try:
+                        w.after_cancel(thumb_job)
+                    except Exception:
+                        pass
+                    w._thumb_after_id = None
+                batches_run = 0
+                while getattr(w, "_thumb_labels", None) and batches_run < 4:
+                    w._load_thumb_batch()
+                    batches_run += 1
+                    thumb_job = getattr(w, "_thumb_after_id", None)
+                    if thumb_job is not None and getattr(w, "_thumb_labels", None) and batches_run < 4:
+                        try:
+                            w.after_cancel(thumb_job)
+                        except Exception:
+                            pass
+                        w._thumb_after_id = None
+            resize_job = getattr(w, "_resize_after_id", None)
+            if resize_job is not None and hasattr(w, "_debounced_render_preview"):
+                try:
+                    w.after_cancel(resize_job)
+                except Exception:
+                    pass
+                w._resize_after_id = None
+                w._debounced_render_preview()
+        except Exception:
+            pass
+
+        # Sync CTkScrollableFrame inner canvas window width
+        try:
+            p_canvas = getattr(w, "_parent_canvas", None)
+            win_id = getattr(w, "_create_window_id", None)
+            if p_canvas is not None and win_id is not None and p_canvas.winfo_exists():
+                p_canvas.update_idletasks()
+                cw = p_canvas.winfo_width()
+                if cw > 1:
+                    p_canvas.itemconfigure(win_id, width=cw)
+                bbox = p_canvas.bbox("all")
+                if bbox is not None:
+                    p_canvas.configure(scrollregion=bbox)
+        except Exception:
+            pass
+
+        try:
+            children = w.winfo_children()
+            if children:
+                queue.extend(children)
+        except Exception:
+            pass
+
+
+def flush_ui_rendering(*widgets: Any, repaint: bool = True) -> None:
+    """
+    Synchronously settles geometry, <Configure>/<Map>/<Expose> events, CustomTkinter
+    canvas drawing, and (when repaint=True) Win32 GDI/DWM painting across all given widgets.
+    """
+    tk_widgets: List[tk.Misc] = []
+    for w in widgets:
+        if w is None:
+            continue
+        if isinstance(w, tk.Misc):
+            try:
+                if w.winfo_exists():
+                    tk_widgets.append(w)
+            except Exception:
+                pass
+        else:
+            try:
+                if hasattr(w, "update_idletasks"):
+                    w.update_idletasks()
+            except Exception:
+                pass
+
+    if not tk_widgets:
+        return
+
+    top: Optional[tk.Misc] = None
+    try:
+        top = tk_widgets[0].winfo_toplevel()
+    except Exception:
+        top = tk_widgets[0]
+
+    for _pass in range(2):
+        for w in tk_widgets:
+            try:
+                if w.winfo_exists():
+                    w.update_idletasks()
+            except Exception:
+                pass
+            _sync_scrollable_and_deferred_views(w)
+        _pump_tcl_window_and_idle_events(top)
+        if repaint:
+            for w in tk_widgets:
+                _win32_redraw_hwnd(w, _RDW_FULL_PAINT)
+            if top is not None and top not in tk_widgets:
+                _win32_redraw_hwnd(top, _RDW_ALLCHILDREN | _RDW_UPDATENOW)
+            _pump_tcl_window_and_idle_events(top)
+        for w in tk_widgets:
+            try:
+                if w.winfo_exists():
+                    w.update_idletasks()
+            except Exception:
+                pass
+
+    if repaint and sys.platform == "win32":
+        try:
+            ctypes.windll.gdi32.GdiFlush()
+        except Exception:
+            pass
+        try:
+            if top is not None and top.winfo_exists() and top.winfo_viewable():
+                ctypes.windll.dwmapi.DwmFlush()
+        except Exception:
+            pass
 
 
 @dataclass(frozen=True)
@@ -68,43 +596,29 @@ TUTORIAL_STEPS: Tuple[TutorialStep, ...] = (
         step_id="pos_normal",
         page_key="pos",
         page_title="ออกใบเสร็จรับเงิน (POS)",
-        title="3. ออกใบเสร็จรับเงินรายคน (POS)",
+        title="3. ออกใบเสร็จรับเงิน (เดี่ยว & ทั้งห้อง)",
         description=(
-            "หน้าหลักสำหรับรับชำระเงินและออกใบเสร็จรายบุคคล ค้นหานักศึกษา เลือกรายการค่าธรรมเนียม "
-            "กำหนดจำนวนและวิธีชำระเงิน จากนั้นบันทึกและพิมพ์ใบเสร็จ PDF ได้ในคลิกเดียว"
+            "หน้าหลักสำหรับรับชำระเงินและออกใบเสร็จ สามารถสลับได้ 2 โหมดคือ 'ออกใบเสร็จเดี่ยว (รายคน)' "
+            "และ 'ออกใบเสร็จทั้งห้อง' พร้อมแผงติ๊กเลือกรายการค่าธรรมเนียมหลายรายการพร้อมกันในส่วนที่ 2"
         ),
         tips=(
-            "เลือกวิธีชำระเงิน (เงินสด / โอนเงิน / QR PromptPay) และตรวจสอบโฟลเดอร์ปลายทางก่อนกดพิมพ์",
-            "ปุ่ม 'บันทึกข้อมูล' จะบันทึกโดยไม่เปิดไฟล์ ส่วน 'บันทึก & พิมพ์ใบเสร็จ (.pdf)' จะสร้างไฟล์พร้อมเปิดทันที",
+            "ในส่วนที่ 2 สามารถติ๊กเลือกรายการค่าธรรมเนียมหลายรายการ แก้ไขจำนวน/ราคา แล้วกดเพิ่มทั้งหมดในคลิกเดียว",
+            "เลือกวิธีชำระเงินและตรวจสอบโฟลเดอร์ปลายทาง จากนั้นกด 'บันทึก & พิมพ์ใบเสร็จ (.pdf)'",
         ),
         target_attr="pos_form",
-    ),
-    TutorialStep(
-        step_id="pos_advanced",
-        page_key="pos",
-        page_title="ออกใบเสร็จรับเงิน (POS)",
-        title="4. โหมดขั้นสูงใน POS (ออกแบบ & แอดวานซ์)",
-        description=(
-            "ด้านบนของหน้า POS สามารถสลับโหมดเป็น 'ออกใบเสร็จยกห้อง' หรือ 'ออกแบบ & แอดวานซ์' "
-            "เพื่อใช้งาน QR PromptPay, ชุดค่าธรรมเนียมสำเร็จรูป, ออกแบบเทมเพลต และ Webhook แจ้งเตือน"
-        ),
-        tips=(
-            "เหมาะสำหรับจัดชุดค่าธรรมเนียมที่ใช้บ่อย เพื่อลดเวลาในการกรอกรายการซ้ำๆ",
-        ),
-        target_attr="mode_switcher",
     ),
     TutorialStep(
         step_id="batch_pos",
         page_key="batch_pos",
         page_title="จัดใบเสร็จทั้งห้อง",
-        title="5. จัดใบเสร็จทั้งห้อง (Batch Classroom)",
+        title="4. จัดใบเสร็จทั้งห้อง (Batch Classroom)",
         description=(
             "ออกใบเสร็จพร้อมกันทั้งห้องเรียนอย่างรวดเร็ว ด้านซ้ายเลือกนำเข้าไฟล์ Excel/CSV "
             "หรือดึงรายชื่อห้องที่มีในระบบ ด้านขวากำหนดรายการค่าใช้จ่ายเดียวกันทั้งห้อง"
         ),
         tips=(
-            "สามารถกด 'ดาวน์โหลดตัวอย่าง Excel' เพื่อดูรูปแบบไฟล์นำเข้าที่ถูกต้อง",
-            "กด 'ดึงค่าเทอมมาตรฐาน' เพื่อโหลดรายการค่าธรรมเนียมตามหลักสูตร แล้วกด 'ออกใบเสร็จทั้งห้อง (.pdf / .docx)'",
+            "สามารถกด '☑️ ติ๊กเลือกหลายรายการ' หรือ 'ดึงค่าเทอมมาตรฐาน' เพื่อเพิ่มค่าธรรมเนียมทั้งห้องได้ไว",
+            "กด 'ออกใบเสร็จทั้งห้อง (.pdf / .docx)' เพื่อบันทึกใบเสร็จรวมพร้อมภาพเข้าคลังภาพอัตโนมัติ",
         ),
         target_attr="batch_workspace",
     ),
@@ -112,14 +626,14 @@ TUTORIAL_STEPS: Tuple[TutorialStep, ...] = (
         step_id="gallery",
         page_key="gallery",
         page_title="คลังภาพใบเสร็จ",
-        title="6. คลังภาพใบเสร็จ (Receipt Gallery)",
+        title="5. คลังภาพใบเสร็จ (Receipt Gallery)",
         description=(
-            "ศูนย์รวมไฟล์ภาพและใบเสร็จที่บันทึกไว้ ค้นหาตามเลขที่ใบเสร็จ ชื่อ ห้อง ชั้นปี หรือวันที่ "
+            "ศูนย์รวมภาพใบเสร็จที่บันทึกและส่งออกแล้วทั้งหมด ค้นหาตามเลขที่ใบเสร็จ ชื่อ ห้อง ชั้นปี หรือวันที่ "
             "พร้อมหน้าต่างแสดงตัวอย่างภาพที่ซูมเข้า-ออกและเลื่อนดูรายละเอียดได้"
         ),
         tips=(
-            "สลับมุมมองแบบตารางภาพย่อหรือแบบรายการ (☰ รายการ) และติ๊ก 'รวมโฟลเดอร์ย่อย' เมื่อต้องการค้นหาทั้งหมด",
-            "ด้านขวาสามารถกด 'บันทึกเป็น...', 'ย้ายโฟลเดอร์', 'เปลี่ยนชื่อ' หรือเปิดโฟลเดอร์ไฟล์ต้นฉบับได้",
+            "ภาพใบเสร็จที่ส่งออกจะซิงค์แสดงอัตโนมัติ หรือกดปุ่ม '🖼️ ซิงค์ภาพใบเสร็จที่ส่งออกแล้ว' ได้ทุกเมื่อ",
+            "ด้านขวาสามารถกด 'บันทึกเป็น', 'ย้าย', 'เปลี่ยนชื่อ' หรือเปิดโฟลเดอร์ไฟล์ต้นฉบับได้",
         ),
         target_attr="gallery_split",
     ),
@@ -127,7 +641,7 @@ TUTORIAL_STEPS: Tuple[TutorialStep, ...] = (
         step_id="receipts",
         page_key="receipts",
         page_title="ประวัติใบเสร็จ",
-        title="7. ประวัติใบเสร็จ & การยกเลิก (Void)",
+        title="6. ประวัติใบเสร็จ & การยกเลิก (Void)",
         description=(
             "ตรวจสอบประวัติใบเสร็จทั้งหมด กรองตามวันที่หรือคำค้นหา พิมพ์ใบเสร็จซ้ำ (.pdf) "
             "ส่งออกรายงานประจำวัน และยกเลิกใบเสร็จที่ออกผิดพลาดพร้อมระบุเหตุผล"
@@ -142,13 +656,14 @@ TUTORIAL_STEPS: Tuple[TutorialStep, ...] = (
         step_id="students",
         page_key="students",
         page_title="ฐานข้อมูลนักศึกษา",
-        title="8. ฐานข้อมูลนักศึกษา",
+        title="7. ฐานข้อมูลนักศึกษา & นำเข้า Excel",
         description=(
-            "จัดการรายชื่อนักศึกษาทั้งหมดในวิทยาลัย รองรับการนำเข้าข้อมูลจำนวนมากจากไฟล์ Excel / CSV "
-            "การค้นหาแยกตามรุ่นปี ระดับชั้น ห้อง และแผนกวิชา"
+            "ขั้นตอนที่ 1 ของการทำงาน: เพิ่มและจัดการรายชื่อนักศึกษาทั้งหมด รองรับการนำเข้าจากไฟล์ Excel / CSV "
+            "พร้อมปุ่มดูตัวอย่างโครงสร้างไฟล์และดาวน์โหลดเทมเพลต"
         ),
         tips=(
-            "คลิกที่แถวรายชื่อนักศึกษาในตารางเพื่อดึงข้อมูลลงฟอร์มด้านล่างสำหรับแก้ไขหรือลบรายการ",
+            "กด '📋 ตัวอย่างไฟล์ Excel' เพื่อดูรูปแบบไฟล์ การจัดเรียงคอลัมน์ และดาวน์โหลดไฟล์ตัวอย่าง",
+            "เพิ่มนักศึกษาเสร็จแล้ว กด '📚 จัดรายวิชา (อศท.28) →' เพื่อไปกำหนดรายวิชาและชุดวิชาต่อได้ทันที",
         ),
         target_attr="students_table",
     ),
@@ -156,14 +671,14 @@ TUTORIAL_STEPS: Tuple[TutorialStep, ...] = (
         step_id="registration",
         page_key="registration",
         page_title="ทะเบียนวิชา (อศท.28)",
-        title="9. ลงทะเบียนเรียน (อศท.28)",
+        title="8. ลงทะเบียนเรียน & ชุดรายวิชาทั้งห้อง (อศท.28)",
         description=(
-            "จัดทำบัตรลงทะเบียนรายวิชา (อศท.28) โหลดวิชาตามหลักสูตรต้นฉบับ 11 วิชา "
-            "คำนวณชั่วโมงทฤษฎี/ปฏิบัติ/หน่วยกิต และค่าธรรมเนียมรวมให้อัตโนมัติ"
+            "ขั้นตอนที่ 2 ของการทำงาน: ติ๊กเลือกรายวิชาหลายวิชาพร้อมกัน สร้างกลุ่มชุดรายวิชา (เช่น ปวช.1 คอมฯ ปี 2569) "
+            "เพื่อนำไปใช้ซ้ำกับนักศึกษาทั้งห้องได้ในคลิกเดียว และพิมพ์บัตร อศท.28"
         ),
         tips=(
-            "เพิ่มรายวิชาได้สูงสุด 15 วิชา เลือกรูปแบบเทมเพลต แล้วกด 'บันทึก & พิมพ์ อศท.28 (.pdf)'",
-            "เมนูนี้สามารถเปิด/ปิดการแสดงผลได้ในหน้า ตั้งค่าระบบ > ข้อมูลสถานศึกษา & ใบเสร็จ",
+            "กด '☑️ ติ๊กเลือกรายวิชาหลายวิชา' เพื่อเลือกหลายวิชาไวๆ หรือกด '📦 จัดการชุดรายวิชา' เพื่อจัดเซ็ทใช้ทั้งห้อง",
+            "สามารถกด '⚙️ ตั้งค่าหน่วยกิต/ค่าธรรมเนียม' เพื่อไปยังหน้ากำหนดราคาต่อหน่วยกิตได้ทันที",
         ),
         target_attr="registration_form",
     ),
@@ -171,9 +686,9 @@ TUTORIAL_STEPS: Tuple[TutorialStep, ...] = (
         step_id="settings",
         page_key="settings",
         page_title="ตั้งค่าระบบ",
-        title="10. ตั้งค่าระบบ & สำรองข้อมูล",
+        title="9. ตั้งค่าระบบ & สำรองข้อมูล",
         description=(
-            "กำหนดข้อมูลสถานศึกษา เลขเล่ม/คำนำหน้าใบเสร็จ จัดการรายการค่าธรรมเนียม "
+            "กำหนดข้อมูลสถานศึกษา เลขเล่ม/คำนำหน้าใบเสร็จ จัดการรายการค่าธรรมเนียมและหน่วยกิต "
             "ตัวเลือก Dropdown และสำรองข้อมูลฐานข้อมูลเป็นไฟล์ .zip เพื่อความปลอดภัย"
         ),
         tips=(
@@ -185,7 +700,7 @@ TUTORIAL_STEPS: Tuple[TutorialStep, ...] = (
 )
 
 
-class TutorialWelcomeDialog(ctk.CTkToplevel):
+class TutorialWelcomeDialog(SafeToplevelMixin, ctk.CTkToplevel):
     """
     Friendly Thai modal shown on first launch asking if the user wants
     an interactive step-by-step walkthrough.
@@ -214,11 +729,14 @@ class TutorialWelcomeDialog(ctk.CTkToplevel):
         self.configure(fg_color=AppTheme.COLOR_SURFACE)
         IconManager.set_window_icon(self)
 
+        parent_viewable = False
         if parent is not None:
             try:
-                self.transient(parent)
+                parent_viewable = bool(parent.winfo_exists() and parent.winfo_viewable())
+                if parent_viewable:
+                    self.transient(parent)
             except Exception:
-                pass
+                parent_viewable = False
 
         self._build_ui()
         self._center_over_parent()
@@ -229,11 +747,17 @@ class TutorialWelcomeDialog(ctk.CTkToplevel):
 
         try:
             self.deiconify()
+            self.update_idletasks()
             self.lift()
-            self.focus_force()
-            self.grab_set()
+            if parent is None or parent_viewable:
+                self.focus_force()
+            if self.winfo_exists() and self.winfo_viewable() and (parent is None or parent_viewable):
+                self.grab_set()
         except Exception:
-            pass
+            try:
+                self.grab_release()
+            except Exception:
+                pass
 
     def _build_ui(self) -> None:
         # Top executive navy accent bar
@@ -373,21 +897,11 @@ class TutorialWelcomeDialog(ctk.CTkToplevel):
         except Exception:
             pass
 
-    def _revert_withdraw_after_windows_set_titlebar_color(self) -> None:
-        try:
-            if self.winfo_exists():
-                super()._revert_withdraw_after_windows_set_titlebar_color()
-        except Exception:
-            pass
-
-    def focus_set(self) -> None:
-        try:
-            if hasattr(self, "winfo_exists") and self.winfo_exists():
-                super().focus_set()
-        except Exception:
-            pass
-
     def destroy(self) -> None:
+        try:
+            self.grab_release()
+        except Exception:
+            pass
         try:
             if hasattr(self, "winfo_exists") and self.winfo_exists():
                 super().destroy()
@@ -449,26 +963,36 @@ class TutorialWelcomeDialog(ctk.CTkToplevel):
 
 class TutorialOverlay(ctk.CTkFrame):
     """
-    Floating AppTheme-styled guided tour card with a 4-panel dimmed backdrop,
-    spotlight cutout + highlight ring around the target widget, smart anchoring
-    next to the target, readable typography, click-anywhere-to-continue,
-    clickable step dots, section jump menu, and navigation buttons.
+    Dark-fog interactive guided tour overlay with a spotlight cutout + highlight ring
+    around the target widget, large high-contrast white typography directly on the
+    dark fog, generous spread-out spacing, click-anywhere-to-continue, clickable step
+    dots, section jump menu, and navigation controls.
     """
 
     HIGHLIGHT_THICKNESS = 4
     SPOTLIGHT_PADDING = 10
     SPOTLIGHT_RADIUS = 18
-    DIM_COLOR = "#0B1120"
-    SCRIM_ALPHA = 0.60
+    DIM_COLOR = "#050914"
+    SCRIM_ALPHA = 0.84
     TRANSPARENT_KEY = "#FF00FE"
     SPOTLIGHT_RING_COLOR = "#38BDF8"
-    CARD_WIDTH = 480
+    CARD_WIDTH = 760
+
+    FOG_BG = "#0B1224"
+    FOG_HEADER_BG = "#111B33"
+    FOG_BORDER = "#38BDF8"
+    FOG_TIPS_BG = "#132140"
+    FOG_TIPS_BORDER = "#2563EB"
+    TEXT_WHITE = "#FFFFFF"
+    TEXT_SOFT_WHITE = "#F1F5F9"
+    TEXT_ACCENT = "#7DD3FC"
+    TEXT_MUTED_LIGHT = "#CBD5E1"
 
     FONT_CARD_BADGE = (AppTheme.FONT_FAMILY, 13, "bold")
-    FONT_CARD_PROGRESS = (AppTheme.FONT_FAMILY, 13)
-    FONT_CARD_TITLE = (AppTheme.FONT_FAMILY, 19, "bold")
-    FONT_CARD_BODY = (AppTheme.FONT_FAMILY, 15)
-    FONT_CARD_TIPS = (AppTheme.FONT_FAMILY, 14)
+    FONT_CARD_PROGRESS = (AppTheme.FONT_FAMILY, 13, "bold")
+    FONT_CARD_TITLE = (AppTheme.FONT_FAMILY, 22, "bold")
+    FONT_CARD_BODY = (AppTheme.FONT_FAMILY, 16)
+    FONT_CARD_TIPS = (AppTheme.FONT_FAMILY, 15)
     FONT_CARD_HINT = (AppTheme.FONT_FAMILY, 13, "bold")
 
     def __init__(
@@ -482,10 +1006,10 @@ class TutorialOverlay(ctk.CTkFrame):
     ):
         super().__init__(
             root,
-            fg_color=AppTheme.COLOR_SURFACE,
+            fg_color=self.FOG_BG,
             border_width=2,
-            border_color=AppTheme.COLOR_ACCENT,
-            corner_radius=AppTheme.RADIUS_CARD,
+            border_color=self.FOG_BORDER,
+            corner_radius=0,
         )
         self._host_root = root
         self._on_prev = on_prev
@@ -503,9 +1027,15 @@ class TutorialOverlay(ctk.CTkFrame):
         self._scrim_supported: bool = False
         self._last_target_widget: Optional[Any] = None
         self._last_root_size: Tuple[int, int] = (0, 0)
+        self._last_root_pos: Tuple[int, int] = (0, 0)
+        self._in_layout: bool = False
+        self._pending_after_ids: List[str] = []
+        self._header: Optional[ctk.CTkFrame] = None
+        self._content: Optional[ctk.CTkFrame] = None
         self._configure_bind_id: Optional[str] = None
         self._map_bind_id: Optional[str] = None
         self._unmap_bind_id: Optional[str] = None
+        self._escape_bind_id: Optional[str] = None
 
         self._build_scrim()
         if not self._scrim_supported:
@@ -533,6 +1063,7 @@ class TutorialOverlay(ctk.CTkFrame):
             )
             canvas.pack(fill="both", expand=True)
             canvas.bind("<Button-1>", self._handle_backdrop_click)
+            scrim.bind("<Escape>", lambda _e: self._handle_skip())
 
             self._scrim = scrim
             self._scrim_canvas = canvas
@@ -558,11 +1089,22 @@ class TutorialOverlay(ctk.CTkFrame):
             self._unmap_bind_id = self._host_root.bind(
                 "<Unmap>", self._on_root_unmap, add="+"
             )
+            self._escape_bind_id = self._host_root.bind(
+                "<Escape>", self._on_escape_key, add="+"
+            )
         except Exception:
             pass
 
+    def _on_escape_key(self, _event: Any = None) -> str:
+        self._handle_skip()
+        return "break"
+
     def _on_root_map(self, _event: Any = None) -> None:
+        if self._in_layout:
+            return
         try:
+            if _event is not None and getattr(_event, "widget", None) not in (None, self._host_root):
+                return
             if self.winfo_exists() and self.winfo_ismapped():
                 self._layout_spotlight_and_card(self._last_target_widget)
         except Exception:
@@ -570,13 +1112,19 @@ class TutorialOverlay(ctk.CTkFrame):
 
     def _on_root_unmap(self, _event: Any = None) -> None:
         try:
+            if _event is not None and getattr(_event, "widget", None) not in (None, self._host_root):
+                return
             if self._scrim is not None and self._scrim.winfo_exists():
                 self._scrim.withdraw()
         except Exception:
             pass
 
     def _on_root_configure(self, _event: Any = None) -> None:
+        if self._in_layout:
+            return
         try:
+            if _event is not None and getattr(_event, "widget", None) not in (None, self._host_root):
+                return
             if not self.winfo_exists() or not self.winfo_ismapped():
                 return
             rw = self._host_root.winfo_width()
@@ -585,11 +1133,26 @@ class TutorialOverlay(ctk.CTkFrame):
             ry = self._host_root.winfo_rooty()
             if (rw, rh) != self._last_root_size and rw > 1 and rh > 1:
                 self._last_root_size = (rw, rh)
+                self._last_root_pos = (rx, ry)
                 self._layout_spotlight_and_card(self._last_target_widget)
-            elif self._scrim is not None and self._scrim.winfo_exists() and self._host_root.winfo_viewable():
+            elif (
+                (rx, ry) != self._last_root_pos
+                and self._scrim is not None
+                and self._scrim.winfo_exists()
+                and self._host_root.winfo_viewable()
+            ):
+                self._last_root_pos = (rx, ry)
                 self._scrim.geometry(f"{rw}x{rh}+{rx}+{ry}")
         except Exception:
             pass
+
+    def _cancel_pending_jobs(self) -> None:
+        for job_id in list(self._pending_after_ids):
+            try:
+                self.after_cancel(job_id)
+            except Exception:
+                pass
+        self._pending_after_ids.clear()
 
     def _build_dim_panels(self) -> None:
         for _ in range(4):
@@ -625,63 +1188,72 @@ class TutorialOverlay(ctk.CTkFrame):
     def _build_card_ui(self) -> None:
         self._bind_click_to_advance(self)
 
-        # Top Navy header strip
+        # Crisp top sky-blue accent bar
+        accent = ctk.CTkFrame(self, fg_color=self.SPOTLIGHT_RING_COLOR, height=4, corner_radius=0)
+        accent.pack(fill="x", side="top", padx=2, pady=(2, 0))
+        self._bind_click_to_advance(accent)
+
+        # Top header strip with page badge & progress
         header = ctk.CTkFrame(
             self,
-            fg_color=AppTheme.COLOR_ACCENT,
-            corner_radius=AppTheme.RADIUS,
-            height=42,
+            fg_color=self.FOG_HEADER_BG,
+            corner_radius=0,
+            height=44,
         )
-        header.pack(fill="x", side="top")
+        header.pack(fill="x", side="top", padx=2)
+        self._header = header
         self._bind_click_to_advance(header)
 
         self.lbl_page_badge = ctk.CTkLabel(
             header,
             text="หน้า: -",
             font=self.FONT_CARD_BADGE,
-            text_color=AppTheme.COLOR_TEXT_LIGHT,
+            text_color=self.TEXT_ACCENT,
         )
-        self.lbl_page_badge.pack(side="left", padx=AppTheme.SPACE_MD, pady=AppTheme.SPACE_SM)
+        self.lbl_page_badge.pack(side="left", padx=(22, 12), pady=10)
         self._bind_click_to_advance(self.lbl_page_badge)
 
         self.lbl_progress = ctk.CTkLabel(
             header,
             text="ขั้นตอนที่ 1 / 1",
             font=self.FONT_CARD_PROGRESS,
-            text_color=AppTheme.COLOR_SECONDARY_BG,
+            text_color=self.TEXT_MUTED_LIGHT,
         )
-        self.lbl_progress.pack(side="right", padx=AppTheme.SPACE_MD, pady=AppTheme.SPACE_SM)
+        self.lbl_progress.pack(side="right", padx=(12, 22), pady=10)
         self._bind_click_to_advance(self.lbl_progress)
 
-        content = ctk.CTkFrame(self, fg_color=AppTheme.COLOR_SURFACE, corner_radius=0)
-        content.pack(fill="both", expand=True, padx=AppTheme.SPACE_MD, pady=AppTheme.SPACE_MD)
+        content = ctk.CTkFrame(self, fg_color=self.FOG_BG, corner_radius=0)
+        content.pack(fill="both", expand=True, padx=24, pady=(14, 18))
+        self._content = content
         self._bind_click_to_advance(content)
 
-        # Jump menu row
+        # Jump menu row (cleanly aligned across top of content)
         jump_row = ctk.CTkFrame(content, fg_color="transparent")
-        jump_row.pack(fill="x", pady=(0, AppTheme.SPACE_SM))
+        jump_row.pack(fill="x", pady=(0, 12))
 
         lbl_jump = ctk.CTkLabel(
             jump_row,
             text="ข้ามไปยังหัวข้อ:",
-            font=AppTheme.FONT_CAPTION,
-            text_color=AppTheme.COLOR_TEXT_MUTED,
+            font=(AppTheme.FONT_FAMILY, 13, "bold"),
+            text_color=self.TEXT_MUTED_LIGHT,
         )
-        lbl_jump.pack(side="left", padx=(0, AppTheme.SPACE_SM))
+        lbl_jump.pack(side="left", padx=(0, 10))
 
         self.jump_var = ctk.StringVar(value="")
         self.jump_menu = ctk.CTkOptionMenu(
             jump_row,
             variable=self.jump_var,
             values=["-"],
-            height=30,
-            font=AppTheme.FONT_CAPTION,
-            fg_color=AppTheme.COLOR_DROPDOWN_FG,
-            button_color=AppTheme.COLOR_DROPDOWN_BTN,
-            button_hover_color=AppTheme.COLOR_DROPDOWN_HOVER,
-            dropdown_fg_color=AppTheme.COLOR_DROPDOWN_MENU,
-            text_color=AppTheme.COLOR_DROPDOWN_TEXT,
-            corner_radius=AppTheme.RADIUS,
+            height=34,
+            font=(AppTheme.FONT_FAMILY, 13),
+            fg_color="#16223B",
+            button_color="#1E3A8A",
+            button_hover_color="#2563EB",
+            dropdown_fg_color="#0F172A",
+            dropdown_hover_color="#1D4ED8",
+            dropdown_text_color=self.TEXT_WHITE,
+            text_color=self.TEXT_WHITE,
+            corner_radius=0,
             command=self._handle_jump_menu,
         )
         self.jump_menu.pack(side="left", fill="x", expand=True)
@@ -690,29 +1262,29 @@ class TutorialOverlay(ctk.CTkFrame):
             content,
             text="",
             font=self.FONT_CARD_TITLE,
-            text_color=AppTheme.COLOR_TEXT,
-            wraplength=420,
+            text_color=self.TEXT_WHITE,
+            wraplength=696,
             justify="left",
         )
-        self.lbl_title.pack(anchor="w", pady=(0, AppTheme.SPACE_XS))
+        self.lbl_title.pack(anchor="w", pady=(2, 10))
         self._bind_click_to_advance(self.lbl_title)
 
         self.lbl_description = ctk.CTkLabel(
             content,
             text="",
             font=self.FONT_CARD_BODY,
-            text_color=AppTheme.COLOR_TEXT_SECONDARY,
-            wraplength=420,
+            text_color=self.TEXT_SOFT_WHITE,
+            wraplength=696,
             justify="left",
         )
-        self.lbl_description.pack(anchor="w", pady=(0, AppTheme.SPACE_SM))
+        self.lbl_description.pack(anchor="w", pady=(0, 14))
         self._bind_click_to_advance(self.lbl_description)
 
         self.tips_frame = ctk.CTkFrame(
             content,
-            fg_color=AppTheme.COLOR_SECONDARY_BG,
+            fg_color=self.FOG_TIPS_BG,
             border_width=1,
-            border_color=AppTheme.COLOR_SECONDARY_BORDER,
+            border_color=self.FOG_TIPS_BORDER,
             corner_radius=AppTheme.RADIUS,
         )
         self._bind_click_to_advance(self.tips_frame)
@@ -720,48 +1292,47 @@ class TutorialOverlay(ctk.CTkFrame):
             self.tips_frame,
             text="",
             font=self.FONT_CARD_TIPS,
-            text_color=AppTheme.COLOR_SECONDARY_TEXT,
-            wraplength=400,
+            text_color="#E0F2FE",
+            wraplength=660,
             justify="left",
         )
-        self.lbl_tips.pack(anchor="w", padx=AppTheme.SPACE_SM, pady=AppTheme.SPACE_SM)
+        self.lbl_tips.pack(anchor="w", padx=18, pady=12)
         self._bind_click_to_advance(self.lbl_tips)
 
         # Clickable step dots row
         self.dots_frame = ctk.CTkFrame(content, fg_color="transparent")
-        self.dots_frame.pack(fill="x", pady=(AppTheme.SPACE_SM, AppTheme.SPACE_XS))
+        self.dots_frame.pack(fill="x", pady=(6, 12))
         self._bind_click_to_advance(self.dots_frame)
 
-        # Click-anywhere hint
-        self.lbl_click_hint = ctk.CTkLabel(
-            content,
-            text="คลิกที่ใดก็ได้เพื่อไปต่อ",
-            font=self.FONT_CARD_HINT,
-            text_color=AppTheme.COLOR_PRIMARY_BLUE,
-        )
-        self.lbl_click_hint.pack(anchor="w", pady=(0, AppTheme.SPACE_SM))
-        self._bind_click_to_advance(self.lbl_click_hint)
-
-        # Action controls row
+        # Action controls row (Skip on left, click hint in center, Prev/Next on right)
         controls = ctk.CTkFrame(content, fg_color="transparent")
-        controls.pack(fill="x", pady=(AppTheme.SPACE_XS, 0))
+        controls.pack(fill="x", pady=(4, 0))
         self._bind_click_to_advance(controls)
 
         self.btn_skip = ctk.CTkButton(
             controls,
             text="ข้าม",
             font=AppTheme.FONT_LABEL,
-            height=AppTheme.CTRL_H_SM,
-            width=72,
-            fg_color=AppTheme.COLOR_NEUTRAL_BTN,
-            hover_color=AppTheme.COLOR_NEUTRAL_BTN_HOVER,
-            text_color=AppTheme.COLOR_TEXT_MUTED,
+            height=38,
+            width=84,
+            fg_color="#0F172A",
+            hover_color="#1E293B",
+            text_color=self.TEXT_MUTED_LIGHT,
             border_width=1,
-            border_color=AppTheme.COLOR_BORDER_STRONG,
+            border_color="#334155",
             corner_radius=AppTheme.RADIUS_BTN,
             command=self._handle_skip,
         )
         self.btn_skip.pack(side="left")
+
+        self.lbl_click_hint = ctk.CTkLabel(
+            controls,
+            text="คลิกที่ใดก็ได้เพื่อไปต่อ",
+            font=self.FONT_CARD_HINT,
+            text_color=self.TEXT_ACCENT,
+        )
+        self.lbl_click_hint.pack(side="left", padx=(20, 12))
+        self._bind_click_to_advance(self.lbl_click_hint)
 
         nav_right = ctk.CTkFrame(controls, fg_color="transparent")
         nav_right.pack(side="right")
@@ -770,27 +1341,27 @@ class TutorialOverlay(ctk.CTkFrame):
             nav_right,
             text="← ย้อนกลับ",
             font=AppTheme.FONT_LABEL,
-            height=AppTheme.CTRL_H_SM,
-            width=104,
-            fg_color=AppTheme.COLOR_NEUTRAL_BTN,
-            hover_color=AppTheme.COLOR_NEUTRAL_BTN_HOVER,
-            text_color=AppTheme.COLOR_TEXT_SECONDARY,
+            height=38,
+            width=118,
+            fg_color="#0F172A",
+            hover_color="#1E293B",
+            text_color=self.TEXT_WHITE,
             border_width=1,
-            border_color=AppTheme.COLOR_BORDER_STRONG,
+            border_color="#334155",
             corner_radius=AppTheme.RADIUS_BTN,
             command=self._handle_prev,
         )
-        self.btn_prev.pack(side="left", padx=(0, AppTheme.SPACE_SM))
+        self.btn_prev.pack(side="left", padx=(0, 10))
 
         self.btn_next = ctk.CTkButton(
             nav_right,
             text="ถัดไป →",
             font=AppTheme.FONT_LABEL,
-            height=AppTheme.CTRL_H_SM,
-            width=110,
+            height=38,
+            width=126,
             fg_color=AppTheme.COLOR_PRIMARY_BLUE,
             hover_color=AppTheme.COLOR_PRIMARY_BLUE_HOVER,
-            text_color=AppTheme.COLOR_TEXT_LIGHT,
+            text_color=self.TEXT_WHITE,
             corner_radius=AppTheme.RADIUS_BTN,
             command=self._handle_next,
         )
@@ -804,11 +1375,24 @@ class TutorialOverlay(ctk.CTkFrame):
         all_steps: List[TutorialStep],
         target_widget: Optional[Any] = None,
     ) -> None:
-        """Renders the given tutorial step, updates dots/menu, and highlights target."""
+        """Prepares step content, settles page/scroll geometry, then reveals atomically."""
+        self._cancel_pending_jobs()
+        was_mapped = False
+        try:
+            was_mapped = bool(self.winfo_ismapped())
+            self.place_forget()
+        except Exception:
+            pass
         try:
             self.pack_propagate(True)
         except Exception:
             pass
+        # If the card was previously mapped, flush the host root immediately while the card
+        # is unplaced so any underlying scrollable canvas repaints its dirty region BEFORE
+        # yview_moveto (ScrollWindowEx) runs on the next step.
+        if was_mapped:
+            flush_ui_rendering(self._host_root)
+
         self._is_last_step = index >= total - 1
         self.lbl_page_badge.configure(text=f"หน้า: {step.page_title}")
         self.lbl_progress.configure(text=f"ขั้นตอนที่ {index + 1} / {total}")
@@ -822,7 +1406,7 @@ class TutorialOverlay(ctk.CTkFrame):
                 self.tips_frame.pack(
                     fill="x",
                     before=self.dots_frame,
-                    pady=(0, AppTheme.SPACE_SM),
+                    pady=(0, 16),
                 )
         else:
             if self.tips_frame.winfo_manager():
@@ -869,15 +1453,15 @@ class TutorialOverlay(ctk.CTkFrame):
                 if i == current_index:
                     color = AppTheme.COLOR_PRIMARY_BLUE
                     hover = AppTheme.COLOR_PRIMARY_BLUE_HOVER
-                    text_color = AppTheme.COLOR_TEXT_LIGHT
+                    text_color = self.TEXT_WHITE
                 elif i < current_index:
                     color = AppTheme.COLOR_SUCCESS
                     hover = AppTheme.COLOR_SUCCESS_HOVER
-                    text_color = AppTheme.COLOR_TEXT_LIGHT
+                    text_color = self.TEXT_WHITE
                 else:
-                    color = AppTheme.COLOR_BORDER_STRONG
-                    hover = AppTheme.COLOR_SLATE
-                    text_color = AppTheme.COLOR_TEXT
+                    color = "#1E293B"
+                    hover = "#334155"
+                    text_color = self.TEXT_MUTED_LIGHT
                 dot.configure(fg_color=color, hover_color=hover, text_color=text_color)
             return
 
@@ -892,33 +1476,34 @@ class TutorialOverlay(ctk.CTkFrame):
             if i == current_index:
                 color = AppTheme.COLOR_PRIMARY_BLUE
                 hover = AppTheme.COLOR_PRIMARY_BLUE_HOVER
-                text_color = AppTheme.COLOR_TEXT_LIGHT
+                text_color = self.TEXT_WHITE
             elif i < current_index:
                 color = AppTheme.COLOR_SUCCESS
                 hover = AppTheme.COLOR_SUCCESS_HOVER
-                text_color = AppTheme.COLOR_TEXT_LIGHT
+                text_color = self.TEXT_WHITE
             else:
-                color = AppTheme.COLOR_BORDER_STRONG
-                hover = AppTheme.COLOR_SLATE
-                text_color = AppTheme.COLOR_TEXT
+                color = "#1E293B"
+                hover = "#334155"
+                text_color = self.TEXT_MUTED_LIGHT
 
             dot = ctk.CTkButton(
                 self.dots_frame,
                 text=str(i + 1),
-                width=24,
-                height=22,
-                font=AppTheme.FONT_CAPTION,
+                width=30,
+                height=26,
+                font=(AppTheme.FONT_FAMILY, 12, "bold"),
                 fg_color=color,
                 hover_color=hover,
                 text_color=text_color,
                 corner_radius=AppTheme.RADIUS,
                 command=lambda idx=i: self._handle_dot_click(idx),
             )
-            dot.pack(side="left", padx=(0, 4))
+            dot.pack(side="left", padx=(0, 6))
             self._step_dots.append(dot)
 
     def begin_transition(self) -> None:
-        """Switches scrim to a clean uniform backdrop while switching pages."""
+        """Hides the card and switches scrim to a clean uniform backdrop while switching pages."""
+        self._cancel_pending_jobs()
         try:
             self.place_forget()
         except Exception:
@@ -941,6 +1526,7 @@ class TutorialOverlay(ctk.CTkFrame):
                         self._scrim.update_idletasks()
             except Exception:
                 pass
+        flush_ui_rendering(self._host_root)
 
     def _ensure_target_scrolled_into_view(self, target_widget: Optional[Any]) -> None:
         """Scrolls an ancestor CTkScrollableFrame if needed so target_widget is visible."""
@@ -960,6 +1546,8 @@ class TutorialOverlay(ctk.CTkFrame):
                 return
 
             canvas = scrollable._parent_canvas
+            _sync_scrollable_and_deferred_views(scrollable)
+            self._host_root.update_idletasks()
             scroll_h = scrollable.winfo_height()
             canvas_h = canvas.winfo_height()
             if scroll_h <= canvas_h or canvas_h <= 1:
@@ -975,71 +1563,172 @@ class TutorialOverlay(ctk.CTkFrame):
             if target_top < visible_top:
                 frac = max(0.0, (target_top - 16) / scroll_h)
                 canvas.yview_moveto(frac)
-                self._host_root.update_idletasks()
+                flush_ui_rendering(self._host_root, scrollable, target_widget)
             elif target_bottom > visible_bottom:
                 frac = max(0.0, min(1.0, (target_bottom - canvas_h + 24) / scroll_h))
                 canvas.yview_moveto(frac)
-                self._host_root.update_idletasks()
+                flush_ui_rendering(self._host_root, scrollable, target_widget)
         except Exception:
             pass
+
+    def _repaint_card_hierarchy(self) -> None:
+        """
+        Ensures the card's background canvas draws first and all packed child containers
+        (header, content, jump menu, labels, tips, step dots, buttons) paint on top of it.
+        """
+        try:
+            if hasattr(self, "_canvas") and self._canvas is not None:
+                try:
+                    tk.Misc.lower(self._canvas)
+                except Exception:
+                    pass
+                self._canvas.update_idletasks()
+            _win32_redraw_hwnd(self, _RDW_FULL_PAINT)
+            _pump_tcl_window_and_idle_events(self)
+            for child in (self._header, self._content):
+                if child is not None:
+                    _win32_redraw_hwnd(child, _RDW_FULL_PAINT)
+            _pump_tcl_window_and_idle_events(self)
+            self.update_idletasks()
+        except Exception:
+            pass
+
+    def _get_scaling_factor(self) -> float:
+        """Returns the active CustomTkinter widget scaling factor (e.g. 1.0, 1.25, 1.5)."""
+        try:
+            if hasattr(self, "_get_widget_scaling"):
+                s = float(self._get_widget_scaling())
+                if s > 0.1:
+                    return s
+        except Exception:
+            pass
+        return 1.0
 
     def _layout_spotlight_and_card(self, target_widget: Optional[Any] = None) -> None:
-        """Atomically measures geometry once, then updates scrim/spotlight and card in one pass."""
-        try:
-            self._host_root.update_idletasks()
-            self._ensure_target_scrolled_into_view(target_widget)
-            self.update_idletasks()
-        except Exception:
-            pass
-
-        try:
-            rw = self._host_root.winfo_width()
-            rh = self._host_root.winfo_height()
-            rx = self._host_root.winfo_rootx()
-            ry = self._host_root.winfo_rooty()
-        except Exception:
+        """Settles page & scroll geometry completely and places card using accurate DPI-aware pixels."""
+        if self._in_layout:
             return
-
-        self._last_root_size = (rw, rh)
-        card_w = min(self.CARD_WIDTH, max(320, rw - 32)) if rw > 40 else self.CARD_WIDTH
-        card_h = max(self.winfo_reqheight(), 280)
-        spotlight = self._get_spotlight_box(target_widget) if (rw > 1 and rh > 1) else None
-
-        if rw > 320 and rh > 280:
-            card_x, card_y = self._compute_card_position(rw, rh, card_w, card_h, spotlight)
-            self.configure(width=card_w, height=card_h)
+        self._in_layout = True
+        try:
             try:
-                self.pack_propagate(False)
+                flush_ui_rendering(self._host_root, target_widget)
+                self._ensure_target_scrolled_into_view(target_widget)
+                flush_ui_rendering(self._host_root, target_widget)
+                self.update_idletasks()
             except Exception:
                 pass
-            self.place(x=card_x, y=card_y)
-        else:
-            card_x = max(0, (rw - card_w) // 2)
-            card_y = max(0, (rh - card_h) // 2)
-            self.place(relx=0.5, rely=0.5, anchor="center")
 
-        try:
-            self._host_root.update_idletasks()
-            self.update_idletasks()
-        except Exception:
-            pass
+            try:
+                rw = self._host_root.winfo_width()
+                rh = self._host_root.winfo_height()
+                rx = self._host_root.winfo_rootx()
+                ry = self._host_root.winfo_rooty()
+            except Exception:
+                return
 
-        actual_cw = self.winfo_width()
-        actual_ch = self.winfo_height()
-        if actual_cw > 1 and actual_ch > 1:
-            card_rect = (self.winfo_x(), self.winfo_y(), actual_cw, actual_ch)
-        else:
-            card_rect = (card_x, card_y, card_w, card_h)
+            scale = self._get_scaling_factor()
+            self._last_root_size = (rw, rh)
+            self._last_root_pos = (rx, ry)
 
-        if self._scrim_supported and self._scrim is not None and self._scrim_canvas is not None:
-            self._render_scrim(rw, rh, rx, ry, spotlight, card_rect)
-        else:
-            self._render_fallback_panels(rw, rh, spotlight)
+            # Compute physical card width first so it fits inside the content area at ANY Windows DPI
+            desired_w_px = int(round(self.CARD_WIDTH * scale))
+            if rw > 40:
+                max_avail_w_px = max(320, rw - 304) if rw >= 960 else max(320, rw - 32)
+                card_w_px = min(desired_w_px, max_avail_w_px)
+            else:
+                card_w_px = desired_w_px
+            card_w_logical = max(320, int(round(card_w_px / scale)))
+            # Keep physical pixel width synced with logical width
+            card_w_px = int(round(card_w_logical * scale))
 
-        try:
-            self.lift()
-        except Exception:
-            pass
+            # Wraplength in logical units (CTkLabel scales internally if applicable, stays >= 600 at full width)
+            wrap_w = max(260, card_w_logical - 56)
+            for lbl, extra in ((self.lbl_title, 0), (self.lbl_description, 0), (self.lbl_tips, 36)):
+                try:
+                    lbl.configure(wraplength=max(220, wrap_w - extra))
+                except Exception:
+                    pass
+            try:
+                self.pack_propagate(True)
+                self.configure(width=card_w_logical)
+                self.update_idletasks()
+            except Exception:
+                pass
+
+            # Measure required height in PHYSICAL pixels, then convert back to logical units ONCE (no double scaling!)
+            natural_h_px = 0
+            try:
+                if self._header is not None and self._content is not None:
+                    self._header.update_idletasks()
+                    self._content.update_idletasks()
+                    natural_h_px = (
+                        self._header.winfo_reqheight()
+                        + self._content.winfo_reqheight()
+                        + int(round(44 * scale))
+                    )
+            except Exception:
+                natural_h_px = 0
+
+            req_h_px = self.winfo_reqheight()
+            min_h_px = int(round(290 * scale))
+            card_h_px = max(req_h_px, natural_h_px, min_h_px)
+            if rh > 280:
+                card_h_px = min(card_h_px, max(240, rh - 48))
+            card_h_logical = max(220, int(round(card_h_px / scale)))
+            card_h_px = int(round(card_h_logical * scale))
+
+            spotlight = self._get_spotlight_box(target_widget) if (rw > 1 and rh > 1) else None
+
+            if rw > 320 and rh > 280:
+                card_x, card_y = self._compute_card_position(rw, rh, card_w_px, card_h_px, spotlight)
+                self.configure(width=card_w_logical, height=card_h_logical)
+                try:
+                    self.pack_propagate(False)
+                except Exception:
+                    pass
+                # CTk.place() multiplies x/y by widget_scaling, so convert physical px -> logical px
+                self.place(
+                    x=int(round(card_x / scale)),
+                    y=int(round(card_y / scale)),
+                )
+            else:
+                card_x = max(0, (rw - card_w_px) // 2)
+                card_y = max(0, (rh - card_h_px) // 2)
+                self.configure(width=card_w_logical, height=card_h_logical)
+                self.place(relx=0.5, rely=0.5, anchor="center")
+
+            try:
+                self.lift()
+                self.update_idletasks()
+                self._repaint_card_hierarchy()
+            except Exception:
+                pass
+
+            # Read the ACTUAL placed physical rectangle so the scrim cutout matches pixel-for-pixel!
+            try:
+                actual_x = self.winfo_x()
+                actual_y = self.winfo_y()
+                actual_w = self.winfo_width() if self.winfo_width() > 1 else card_w_px
+                actual_h = self.winfo_height() if self.winfo_height() > 1 else card_h_px
+                card_rect = (actual_x, actual_y, actual_w, actual_h)
+            except Exception:
+                card_rect = (card_x, card_y, card_w_px, card_h_px)
+
+            # Render dark fog scrim & spotlight after card is placed and painted
+            if self._scrim_supported and self._scrim is not None and self._scrim_canvas is not None:
+                self._render_scrim(rw, rh, rx, ry, spotlight, card_rect)
+                flush_ui_rendering(self._scrim, self, self._host_root)
+                self._repaint_card_hierarchy()
+            else:
+                self._render_fallback_panels(rw, rh, spotlight)
+                try:
+                    self.lift()
+                except Exception:
+                    pass
+                flush_ui_rendering(self, self._host_root)
+                self._repaint_card_hierarchy()
+        finally:
+            self._in_layout = False
 
     @staticmethod
     def _rounded_rect_points(x1: int, y1: int, x2: int, y2: int, r: int) -> List[int]:
@@ -1077,10 +1766,9 @@ class TutorialOverlay(ctk.CTkFrame):
 
             if spotlight is not None:
                 sx, sy, sw, sh = spotlight
-                pts = self._rounded_rect_points(sx, sy, sx + sw, sy + sh, self.SPOTLIGHT_RADIUS)
-                canvas.create_polygon(
-                    pts,
-                    smooth=True,
+                # Use crisp sharp rectangle (zero smooth-polygon magenta anti-aliasing fringe on Windows!)
+                canvas.create_rectangle(
+                    sx, sy, sx + sw, sy + sh,
                     fill=self.TRANSPARENT_KEY,
                     outline=self.SPOTLIGHT_RING_COLOR,
                     width=self.HIGHLIGHT_THICKNESS,
@@ -1088,8 +1776,12 @@ class TutorialOverlay(ctk.CTkFrame):
                 )
 
             cx, cy, cw, ch = card_rect
+            # Exact pixel cutout + 1px padding so the tutorial card is 100% crisp and unobscured
             canvas.create_rectangle(
-                cx, cy, cx + cw, cy + ch,
+                max(0, cx - 1),
+                max(0, cy - 1),
+                min(rw, cx + cw + 1),
+                min(rh, cy + ch + 1),
                 fill=self.TRANSPARENT_KEY,
                 outline="",
                 tags="card_cutout",
@@ -1239,8 +1931,22 @@ class TutorialOverlay(ctk.CTkFrame):
 
     @staticmethod
     def _place_rect(widget: Any, x: int, y: int, w: int, h: int) -> None:
-        widget.configure(width=max(1, int(w)), height=max(1, int(h)))
-        widget.place(x=int(x), y=int(y))
+        scale = 1.0
+        try:
+            if hasattr(widget, "_get_widget_scaling"):
+                s = float(widget._get_widget_scaling())
+                if s > 0.1:
+                    scale = s
+        except Exception:
+            scale = 1.0
+        widget.configure(
+            width=max(1, int(round(w / scale))),
+            height=max(1, int(round(h / scale))),
+        )
+        widget.place(
+            x=int(round(x / scale)),
+            y=int(round(y / scale)),
+        )
 
     def _highlight_widget(self, target_widget: Optional[Any]) -> None:
         """Updates spotlight backdrop and ring around target_widget without clearing first."""
@@ -1291,6 +1997,7 @@ class TutorialOverlay(ctk.CTkFrame):
             ("<Configure>", self._configure_bind_id),
             ("<Map>", self._map_bind_id),
             ("<Unmap>", self._unmap_bind_id),
+            ("<Escape>", self._escape_bind_id),
         ):
             if bind_id is not None:
                 try:
@@ -1300,6 +2007,7 @@ class TutorialOverlay(ctk.CTkFrame):
         self._configure_bind_id = None
         self._map_bind_id = None
         self._unmap_bind_id = None
+        self._escape_bind_id = None
 
         if self._scrim is not None:
             try:
@@ -1376,9 +2084,11 @@ class InteractiveTutorialManager:
         on_skip: Optional[Callable[[], None]] = None,
         widget_resolver: Optional[Callable[[TutorialStep], Optional[Any]]] = None,
         steps: Optional[Iterable[TutorialStep]] = None,
+        page_ready_callback: Optional[Callable[[], None]] = None,
     ):
         self.root = root
         self.navigate_callback = navigate_callback
+        self.page_ready_callback = page_ready_callback
         self.visible_pages = list(visible_pages) if visible_pages is not None else None
         self.user_role = user_role or "STAFF"
         self.config = config
@@ -1397,6 +2107,10 @@ class InteractiveTutorialManager:
         self.is_active: bool = False
         self.overlay: Optional[TutorialOverlay] = None
         self._last_page_key: Optional[str] = None
+        self._step_generation: int = 0
+        self._in_transition: bool = False
+        self._queued_step_index: Optional[int] = None
+        self._pending_after_ids: List[str] = []
 
     @staticmethod
     def filter_steps(
@@ -1459,31 +2173,73 @@ class InteractiveTutorialManager:
         self.go_to_step(clamped)
         return True
 
+    def _cancel_pending_timers(self) -> None:
+        for job_id in list(self._pending_after_ids):
+            try:
+                if hasattr(self.root, "after_cancel"):
+                    self.root.after_cancel(job_id)
+            except Exception:
+                pass
+        self._pending_after_ids.clear()
+        if self.overlay is not None:
+            self.overlay._cancel_pending_jobs()
+
     def go_to_step(self, index: int) -> None:
-        """Navigates to the specified step index and updates the overlay."""
+        """Pre-loads the target page and layout completely before revealing the step."""
         if not self.steps:
             return
         if index < 0 or index >= len(self.steps):
             return
 
-        self.current_index = index
-        step = self.steps[index]
+        self._cancel_pending_timers()
+        self._step_generation += 1
 
-        if self.navigate_callback is not None and step.page_key != self._last_page_key:
-            if self.overlay is not None and self._last_page_key is not None:
-                self.overlay.begin_transition()
-            self.navigate_callback(step.page_key)
-            self._last_page_key = step.page_key
+        if self._in_transition:
+            self._queued_step_index = index
+            return
 
-        target_widget = self._resolve_target_widget(step)
-        if self.overlay is not None:
-            self.overlay.show_step(
-                step=step,
-                index=self.current_index,
-                total=len(self.steps),
-                all_steps=self.steps,
-                target_widget=target_widget,
-            )
+        self._in_transition = True
+        try:
+            next_idx: Optional[int] = index
+            while next_idx is not None and self.is_active:
+                self._queued_step_index = None
+                self.current_index = next_idx
+                step = self.steps[next_idx]
+                gen = self._step_generation
+
+                if self.navigate_callback is not None and step.page_key != self._last_page_key:
+                    if self.overlay is not None:
+                        self.overlay.begin_transition()
+                    self.navigate_callback(step.page_key)
+                    self._last_page_key = step.page_key
+                    if self.page_ready_callback is not None:
+                        try:
+                            self.page_ready_callback()
+                        except Exception:
+                            pass
+                    flush_ui_rendering(self.root)
+
+                if not self.is_active or gen != self._step_generation:
+                    if self._queued_step_index is not None:
+                        next_idx = self._queued_step_index
+                        continue
+                    break
+
+                target_widget = self._resolve_target_widget(step)
+                flush_ui_rendering(self.root, target_widget)
+                if self.overlay is not None and self.is_active:
+                    self.overlay.show_step(
+                        step=step,
+                        index=self.current_index,
+                        total=len(self.steps),
+                        all_steps=self.steps,
+                        target_widget=target_widget,
+                    )
+
+                next_idx = self._queued_step_index
+        finally:
+            self._in_transition = False
+            self._queued_step_index = None
 
     def next_step(self) -> None:
         """Advances to the next step, or completes the tutorial on the last step."""
@@ -1518,6 +2274,9 @@ class InteractiveTutorialManager:
     def stop(self) -> None:
         """Tears down the overlay cleanly without triggering completion callbacks."""
         self.is_active = False
+        self._step_generation += 1
+        self._queued_step_index = None
+        self._cancel_pending_timers()
         self._last_page_key = None
         if self.overlay is not None:
             self.overlay.destroy_overlay()

@@ -1,10 +1,10 @@
 import datetime
 import os
 from tkinter import filedialog, messagebox
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, List, Optional
 import customtkinter as ctk
 
-from core.config import format_receipt_date_thai
+from core.config import format_receipt_date_thai, get_current_buddhist_year, get_default_term
 from core.database import DatabaseManager
 from core.models import UserSession
 from exporters.excel_exporter import ExcelFinanceExporter
@@ -43,23 +43,21 @@ class DashboardView(ctk.CTkFrame):
         self._last_data_version: int = -1
 
         # Master filter options from database
-        filter_meta = self.db.get_dashboard_filter_metadata()
-        master_terms = filter_meta.get("terms", []) or ["1/2569", "2/2569"]
-        master_levels = filter_meta.get("levels", []) or ["ปวช.1", "ปวช.2", "ปวช.3", "ปวส.1", "ปวส.2"]
-        master_depts = filter_meta.get("departments", []) or []
-
-        self.terms = ["ทั้งหมด"] + [t for t in master_terms if t != "ทั้งหมด"]
-        self.levels = ["ทั้งหมด"] + [l for l in master_levels if l != "ทั้งหมด"]
-        self.departments = ["ทั้งหมด"] + [d for d in master_depts if d != "ทั้งหมด"]
+        self.terms: List[str] = []
+        self.levels: List[str] = []
+        self.departments: List[str] = []
         self.periods = list(self.PERIOD_MAP.keys())
 
-        curr_term = self.config.get("current_semester", "1/2569")
+        curr_term = self._get_config_active_term()
+        self._load_filter_metadata()
         init_term = curr_term if curr_term in self.terms else "ทั้งหมด"
 
         self.selected_term_var = ctk.StringVar(value=init_term)
+        self.term_var = self.selected_term_var
         self.selected_level_var = ctk.StringVar(value="ทั้งหมด")
         self.selected_dept_var = ctk.StringVar(value="ทั้งหมด")
         self.selected_period_var = ctk.StringVar(value="ทั้งหมด (All Time)")
+        self._last_synced_term: str = curr_term
 
         # ------------------------------------------------------------------
         # 0. SCROLLABLE BODY AREA (All dashboard content scrolls together)
@@ -457,16 +455,77 @@ class DashboardView(ctk.CTkFrame):
         if self.on_navigate:
             self.on_navigate(tab_key)
 
+    def _get_config_active_term(self) -> str:
+        """Returns the active semester from config, falling back to the dynamic current Buddhist year term."""
+        return str(self.config.get("current_semester") or "").strip() or get_default_term()
+
+    def _load_filter_metadata(self) -> None:
+        """Loads term, level, and department filter lists from DB and config without hardcoded years."""
+        filter_meta = self.db.get_dashboard_filter_metadata() or {}
+        year_be = get_current_buddhist_year()
+        default_terms = [f"1/{year_be}", f"2/{year_be}"]
+
+        raw_terms = list(filter_meta.get("terms", []) or [])
+        if hasattr(self.db, "get_options"):
+            try:
+                for opt_term in self.db.get_options("TERM") or []:
+                    if opt_term and opt_term not in raw_terms:
+                        raw_terms.append(opt_term)
+            except Exception:
+                pass
+        curr_term = self._get_config_active_term()
+        if curr_term and curr_term not in raw_terms:
+            raw_terms.insert(0, curr_term)
+        master_terms = raw_terms or default_terms
+        master_levels = filter_meta.get("levels", []) or ["ปวช.1", "ปวช.2", "ปวช.3", "ปวส.1", "ปวส.2"]
+        master_depts = filter_meta.get("departments", []) or []
+
+        self.terms = ["ทั้งหมด"] + [t for t in master_terms if t and t != "ทั้งหมด"]
+        self.levels = ["ทั้งหมด"] + [l for l in master_levels if l and l != "ทั้งหมด"]
+        self.departments = ["ทั้งหมด"] + [d for d in master_depts if d and d != "ทั้งหมด"]
+
+    def _refresh_filter_options(self, sync_active_term: bool = False) -> None:
+        """Updates dropdown widget option lists and optionally syncs selected term to active config term."""
+        self._load_filter_metadata()
+        curr_term = self._get_config_active_term()
+
+        if hasattr(self, "opt_term"):
+            self.opt_term.configure(values=self.terms)
+        if hasattr(self, "opt_level"):
+            self.opt_level.configure(values=self.levels)
+        if hasattr(self, "opt_dept"):
+            self.opt_dept.configure(values=self.departments)
+
+        if sync_active_term:
+            self.selected_term_var.set(curr_term if curr_term in self.terms else "ทั้งหมด")
+        elif self.selected_term_var.get() not in self.terms:
+            self.selected_term_var.set(curr_term if curr_term in self.terms else "ทั้งหมด")
+
+        if self.selected_level_var.get() not in self.levels:
+            self.selected_level_var.set("ทั้งหมด")
+        if self.selected_dept_var.get() not in self.departments:
+            self.selected_dept_var.set("ทั้งหมด")
+
+        self._last_synced_term = curr_term
+
+    def on_config_updated(self):
+        """Immediately refreshes term/filter dropdowns, selects the new active term, and reloads analytics."""
+        self._refresh_filter_options(sync_active_term=True)
+        self.refresh_dashboard()
+
     def on_show(self):
-        """Refresh dashboard data only if the underlying DB data version changed."""
+        """Refresh dashboard filters and analytics when DB data version or active term changed."""
         current_version = getattr(self.db, "data_version", None)
-        if current_version is None or current_version != getattr(self, "_last_data_version", -1):
+        curr_term = self._get_config_active_term()
+        term_changed = curr_term != getattr(self, "_last_synced_term", "")
+        version_changed = current_version is None or current_version != getattr(self, "_last_data_version", -1)
+        if version_changed or term_changed:
+            self._refresh_filter_options(sync_active_term=term_changed)
             self.refresh_dashboard()
 
     def reset_filters(self):
         """Reset all filter dropdowns back to initial/unfiltered state."""
-        curr_term = self.config.get("current_semester", "1/2569")
-        self.selected_term_var.set(curr_term if curr_term in self.terms else "ทั้งหมด")
+        self._refresh_filter_options(sync_active_term=True)
         self.selected_level_var.set("ทั้งหมด")
         self.selected_dept_var.set("ทั้งหมด")
         self.selected_period_var.set("ทั้งหมด (All Time)")

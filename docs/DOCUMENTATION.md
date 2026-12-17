@@ -46,7 +46,7 @@
 | **Security & Crypto** | **`hashlib`, `os`** | แฮชรหัสผ่าน PBKDF2 (120,000 รอบ), SHA-256 Hash Chain และ PDPA Data Masking | `core/security.py`, `core/database.py` |
 | **Backup & Archive** | **`sqlite3.backup`, `zipfile`** | สำรองฐานข้อมูล Online Hot Backup (.db) และบีบอัด Zip Full Backup พร้อมหลักฐาน | `core/config.py` |
 | **Webhook / Alert** | **`urllib.request`, `threading`** | ส่งแจ้งเตือนธุรกรรมเบื้องหลัง (Background Thread) ไปยัง LINE, Discord หรือ n8n | `exporters/webhook_exporter.py` |
-| **Build & Packaging** | **PyInstaller** | แพ็กเกจแอปพลิเคชันเป็นไฟล์ Executable (.exe) สำหรับใช้งานบน Windows ทันที | `CollegeFinanceGodApp.spec` |
+| **Build & Packaging** | **PyInstaller** | แพ็กเกจแอปพลิเคชันเป็นไฟล์ Executable (.exe) สำหรับใช้งานบน Windows ทันที | `installer/CollegeFinanceGodApp.spec` |
 | **Testing** | **`unittest`, PIL** | ชุดทดสอบระบบอัตโนมัติ (Automated Unit & Integration Test Suite) | `test_suite.py` |
 
 ---
@@ -57,9 +57,9 @@
 CollegeFinanceGodApp/
 ├── main.py                        # จุดเริ่มต้นการทำงานของโปรแกรม (Application Entry Point & Controller)
 ├── config.json                    # ไฟล์ตั้งค่าระบบ (ชื่อสถานศึกษา, เล่มที่/ช่วงเลขที่ใบเสร็จ, โฟลเดอร์ส่งออก ฯลฯ)
-├── Run_SPVC_Receipt.bat           # ไฟล์ Batch สำหรับดับเบิลคลิกเปิดโปรแกรมบน Windows
+├── Start_App.bat                  # ไฟล์ Batch สำหรับดับเบิลคลิกเปิดโปรแกรมบน Windows
 ├── SPVC_Receipt_App.exe           # ไฟล์ Executable (.exe) สำหรับเปิดโปรแกรมโดยตรงหรือทำ Shortcut บน Desktop
-├── CollegeFinanceGodApp.spec      # ไฟล์ตั้งค่าสำหรับสั่ง Build โปรแกรมเป็น .exe ด้วย PyInstaller
+├── installer/CollegeFinanceGodApp.spec  # ไฟล์ตั้งค่าสำหรับสั่ง Build โปรแกรมเป็น .exe ด้วย PyInstaller (ไฟล์ Build ทั้งหมดอยู่ใน installer/)
 ├── test_suite.py                  # ชุดทดสอบระบบอัตโนมัติ (Unit & Integration Tests)
 ├── README.md                      # เอกสารแนะนำโปรเจคฉบับย่อ
 ├── DOCUMENTATION.md               # เอกสารประกอบโครงการและคู่มือการใช้งานฉบับสมบูรณ์ (ไฟล์นี้)
@@ -450,7 +450,7 @@ flowchart TD
 ### 6.1 วิธีเปิดโปรแกรม (Starting the Application)
 ผู้ใช้งานสามารถเปิดโปรแกรมได้ 3 วิธี (เลือกวิธีใดวิธีหนึ่ง):
 1. **วิธีที่สะดวกที่สุด**: ดับเบิลคลิกที่ไฟล์ **`SPVC_Receipt_App.exe`** ในโฟลเดอร์โปรเจค (สามารถคลิกขวาที่ไฟล์นี้ เลือก *Send to* ➔ *Desktop (create shortcut)* เพื่อสร้างไอคอนไว้บนหน้าจอ Desktop ได้)
-2. **เปิดผ่านไฟล์ Batch**: ดับเบิลคลิกที่ไฟล์ **`Run_SPVC_Receipt.bat`**
+2. **เปิดผ่านไฟล์ Batch**: ดับเบิลคลิกที่ไฟล์ **`Start_App.bat`**
 3. **เปิดผ่านคำสั่ง Python (สำหรับนักพัฒนา)**:
    ```powershell
    python main.py

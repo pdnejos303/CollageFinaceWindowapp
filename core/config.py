@@ -8,12 +8,36 @@ import sys
 import zipfile
 from typing import Any, Dict, Optional, Tuple
 
+def get_current_buddhist_year(dt: Optional[datetime.date] = None) -> str:
+    """Returns the current Thai Buddhist Era (BE) year as a 4-digit string."""
+    yr = dt.year if dt is not None else datetime.datetime.now().year
+    byear = yr + 543 if yr < 2400 else yr
+    return str(byear)
+
+
+def get_default_term(semester: int = 1, dt: Optional[datetime.date] = None) -> str:
+    """Returns the default academic term string for the current Buddhist year (e.g. '1/<BE_YEAR>')."""
+    sem = str(semester).strip() if semester is not None else "1"
+    sem = sem or "1"
+    return f"{sem}/{get_current_buddhist_year(dt)}"
+
+
+def extract_academic_year_from_term(term_code: Any, dt: Optional[datetime.date] = None) -> str:
+    """Extracts the 4-digit Buddhist academic year from a term string (e.g. '2/2570' -> '2570')."""
+    raw = str(term_code or "").strip()
+    m = re.search(r"(\d{4})", raw)
+    if m:
+        yr = int(m.group(1))
+        return str(yr + 543 if yr < 2400 else yr)
+    return get_current_buddhist_year(dt)
+
+
 DEFAULT_CONFIG: Dict[str, Any] = {
     "college_name": "วิทยาลัยอาชีวศึกษาสุพรรณบุรี",
     "college_address": "455 ถ.พระพันวษา ต.ท่าพี่เลี้ยง อ.เมืองสุพรรณบุรี จ.สุพรรณบุรี 72000",
     "college_tax_id": "0994000159721",
-    "fiscal_year": "2569",
-    "current_semester": "1/2569",
+    "fiscal_year": get_current_buddhist_year(),
+    "current_semester": get_default_term(1),
     "cashier_position": "ครู",
     "receipt_book_no": "7006",
     "receipt_prefix": "",
@@ -30,9 +54,21 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "evidence_folder": "",
     "theme_accent": "#000000",
     "bill_template_style": "CLASSIC",
-    "show_course_registration": False,
+    "show_course_registration": True,
     "tutorial_completed": False,
+    "setup_completed": False,
 }
+
+
+def get_default_config(dt: Optional[datetime.date] = None) -> Dict[str, Any]:
+    """Returns a fresh copy of DEFAULT_CONFIG with dynamic current Buddhist year and semester."""
+    byear = get_current_buddhist_year(dt)
+    cfg = DEFAULT_CONFIG.copy()
+    cfg["fiscal_year"] = byear
+    cfg["current_semester"] = f"1/{byear}"
+    return cfg
+
+APP_NAME = "CollegeFinanceGodApp"
 
 
 def normalize_template_style(raw_style: Any = None) -> str:
@@ -229,33 +265,95 @@ def format_receipt_date_thai(raw_date: Any = None) -> str:
     return str(raw_date).strip()
 
 
+def get_resource_dir() -> str:
+    """Returns the read-only bundled resource root (sys._MEIPASS when frozen, else repo root)."""
+    if getattr(sys, "frozen", False):
+        return getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(sys.executable)))
+    return os.path.abspath(os.path.dirname(os.path.dirname(__file__)))
+
+
+def get_app_data_dir() -> str:
+    """
+    Returns the writable user data directory.
+    - When frozen: %LOCALAPPDATA%\\CollegeFinanceGodApp on Windows (unless portable.flag exists next to sys.executable).
+    - When running from source: repo root so dev/tests work unchanged.
+    """
+    if getattr(sys, "frozen", False):
+        exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+        if os.path.exists(os.path.join(exe_dir, "portable.flag")):
+            return exe_dir
+        if sys.platform == "win32":
+            local_app_data = os.environ.get("LOCALAPPDATA") or os.path.expanduser(r"~\AppData\Local")
+        else:
+            local_app_data = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
+        app_dir = os.path.join(local_app_data, APP_NAME)
+        os.makedirs(app_dir, exist_ok=True)
+        return app_dir
+    return os.path.abspath(os.path.dirname(os.path.dirname(__file__)))
+
+
+def get_base_dir() -> str:
+    """Backwards-compatible alias for read-only bundled resource directory."""
+    return get_resource_dir()
+
+
 def get_garuda_emblem_path(base_dir: str = None) -> str:
     """Returns the canonical path to the Garuda emblem image for official receipts."""
-    base = base_dir or get_base_dir()
+    base = base_dir or get_resource_dir()
     garuda_path = os.path.join(base, "data", "garuda_emblem.png")
     if os.path.exists(garuda_path):
         return garuda_path
     return ""
 
 
-def get_base_dir() -> str:
-    if getattr(sys, "frozen", False):
-        return os.path.dirname(sys.executable)
-    return os.path.abspath(os.path.dirname(os.path.dirname(__file__)))
+def get_data_dir(base_dir: str = None) -> str:
+    base = base_dir or get_app_data_dir()
+    data_dir = os.path.join(base, "data")
+    os.makedirs(data_dir, exist_ok=True)
+    return data_dir
+
+
+def get_error_log_path(base_dir: str = None) -> str:
+    """Returns the writable path of the persistent unhandled-error log (<data_dir>/error_log.txt)."""
+    return os.path.join(get_data_dir(base_dir), "error_log.txt")
+
+
+def append_error_log(text: str, base_dir: str = None) -> bool:
+    """Appends text to the error log. Never raises; returns True on success."""
+    try:
+        with open(get_error_log_path(base_dir), "a", encoding="utf-8") as f:
+            f.write(text)
+        return True
+    except Exception:
+        return False
 
 
 def get_config_path(base_dir: str = None) -> str:
-    base = base_dir or get_base_dir()
+    base = base_dir or get_app_data_dir()
     return os.path.join(base, "config.json")
 
 
+def get_db_path(base_dir: str = None) -> str:
+    return os.path.join(get_data_dir(base_dir), "college_finance.db")
+
+
+def get_backups_dir(base_dir: str = None) -> str:
+    backups_dir = os.path.join(get_data_dir(base_dir), "backups")
+    os.makedirs(backups_dir, exist_ok=True)
+    return backups_dir
+
+
+CONFIG_PATH = get_config_path()
+DB_PATH = get_db_path()
+
+
 def load_config(base_dir: str = None) -> Dict[str, Any]:
-    base = base_dir or get_base_dir()
-    cfg = DEFAULT_CONFIG.copy()
-    cfg["default_export_folder"] = os.path.join(base, "exports_output")
-    cfg["evidence_folder"] = os.path.join(base, "data", "evidence")
-    os.makedirs(cfg["default_export_folder"], exist_ok=True)
-    os.makedirs(cfg["evidence_folder"], exist_ok=True)
+    base = base_dir or get_app_data_dir()
+    cfg = get_default_config()
+    default_export = os.path.join(base, "exports_output")
+    default_evidence = os.path.join(base, "data", "evidence")
+    cfg["default_export_folder"] = default_export
+    cfg["evidence_folder"] = default_evidence
 
     path = get_config_path(base)
     if os.path.exists(path):
@@ -267,15 +365,26 @@ def load_config(base_dir: str = None) -> Dict[str, Any]:
                         cfg[k] = v
                     elif k in cfg and isinstance(v, (bool, int, float)):
                         cfg[k] = v
+                if "setup_completed" not in loaded and loaded.get("tutorial_completed") is True:
+                    cfg["setup_completed"] = True
         except Exception as e:
             print(f"Warning: could not load config.json: {e}")
+
+    for key, fallback in (("default_export_folder", default_export), ("evidence_folder", default_evidence)):
+        try:
+            os.makedirs(cfg[key], exist_ok=True)
+        except Exception:
+            cfg[key] = fallback
+            os.makedirs(cfg[key], exist_ok=True)
+
     return cfg
 
 
 def save_config(cfg: Dict[str, Any], base_dir: str = None) -> bool:
     path = get_config_path(base_dir)
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    data = {k: cfg.get(k, DEFAULT_CONFIG.get(k)) for k in DEFAULT_CONFIG.keys()}
+    defaults = get_default_config()
+    data = {k: cfg.get(k, defaults.get(k)) for k in defaults.keys()}
     with open(path, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=4)
     return True
@@ -330,6 +439,8 @@ def export_full_zip_backup(db_path: str, evidence_dir: str, output_dir: str = No
     stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
     zip_path = os.path.join(out_folder, f"SPVC_FullBackup_{stamp}.zip")
 
+    zip_abs = os.path.abspath(zip_path)
+    hot_db_abs = os.path.abspath(hot_db) if hot_db else ""
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
         if hot_db and os.path.exists(hot_db):
             zf.write(hot_db, arcname="college_finance.db")
@@ -337,6 +448,9 @@ def export_full_zip_backup(db_path: str, evidence_dir: str, output_dir: str = No
             for root_dir, _, files in os.walk(evidence_dir):
                 for file in files:
                     full_p = os.path.join(root_dir, file)
+                    full_abs = os.path.abspath(full_p)
+                    if full_abs == zip_abs or (hot_db_abs and full_abs == hot_db_abs):
+                        continue
                     rel_p = os.path.relpath(full_p, os.path.dirname(evidence_dir))
                     zf.write(full_p, arcname=rel_p)
     return zip_path

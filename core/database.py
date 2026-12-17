@@ -9,7 +9,11 @@ from typing import Any, Dict, List, Optional, Tuple
 from core.config import (
     THAI_MONTHS_LONG,
     THAI_MONTHS_SHORT,
+    extract_academic_year_from_term,
     format_receipt_date_thai,
+    get_current_buddhist_year,
+    get_db_path,
+    get_default_term,
     parse_date_robust,
     split_receipt_prefix_and_number,
     thai_baht_text,
@@ -45,6 +49,140 @@ def derive_year_level_and_education_level(class_group: str, default_year: int = 
     return default_year, default_edu
 
 
+_PROMOTION_MAX_YEAR: Dict[str, int] = {
+    "ปวช": 3,
+    "ปวส": 2,
+    "ทล.บ": 2,
+}
+
+
+def _compute_payment_status(paid_amount: float, total_fee: float) -> str:
+    paid = round(float(paid_amount or 0.0), 2)
+    fee = round(float(total_fee or 0.0), 2)
+    if fee <= 0 or paid >= fee:
+        return "PAID"
+    if paid > 0:
+        return "PARTIAL"
+    return "UNPAID"
+
+
+def compute_student_promotion(
+    education_level: str,
+    class_group: str,
+    year_level: int = 1,
+    graduate_top_levels: bool = True,
+) -> Dict[str, Any]:
+    """
+    Computes the next academic level transition for a single student.
+    Rules:
+      - ปวช.1 -> ปวช.2, ปวช.2 -> ปวช.3, ปวช.3 -> GRADUATE
+      - ปวส.1 -> ปวส.2, ปวส.2 -> GRADUATE
+      - ทล.บ.1 -> ทล.บ.2, ทล.บ.2 -> GRADUATE
+    Preserves room/suffix variants in class_group (e.g. 'ปวช.1/2 (ทวิภาคี)' -> 'ปวช.2/2 (ทวิภาคี)').
+    """
+    edu_raw = str(education_level or "").strip()
+    cg_raw = str(class_group or "").strip()
+    cur_yr_int = int(year_level or 1)
+
+    m = re.search(r"(ปวช|ปวส|ทล\.บ)\.?\s*(\d+)", edu_raw)
+    if not m:
+        m = re.search(r"(ปวช|ปวส|ทล\.บ)\.?\s*(\d+)", cg_raw)
+
+    if not m:
+        return {
+            "action": "SKIP",
+            "from_education_level": edu_raw or cg_raw or "-",
+            "to_education_level": edu_raw or cg_raw or "-",
+            "from_class_group": cg_raw,
+            "to_class_group": cg_raw,
+            "from_year_level": cur_yr_int,
+            "to_year_level": cur_yr_int,
+        }
+
+    prefix = m.group(1)
+    yr = int(m.group(2))
+    from_edu = f"{prefix}.{yr}"
+    max_yr = _PROMOTION_MAX_YEAR.get(prefix)
+
+    if max_yr is None or yr <= 0 or yr > max_yr:
+        return {
+            "action": "SKIP",
+            "from_education_level": from_edu,
+            "to_education_level": from_edu,
+            "from_class_group": cg_raw,
+            "to_class_group": cg_raw,
+            "from_year_level": yr,
+            "to_year_level": yr,
+        }
+
+    if yr == max_yr:
+        if graduate_top_levels:
+            return {
+                "action": "GRADUATE",
+                "from_education_level": from_edu,
+                "to_education_level": "จบการศึกษา (GRADUATED)",
+                "from_class_group": cg_raw,
+                "to_class_group": cg_raw,
+                "from_year_level": yr,
+                "to_year_level": yr,
+            }
+        return {
+            "action": "SKIP",
+            "from_education_level": from_edu,
+            "to_education_level": from_edu,
+            "from_class_group": cg_raw,
+            "to_class_group": cg_raw,
+            "from_year_level": yr,
+            "to_year_level": yr,
+        }
+
+    next_yr = yr + 1
+    to_edu = f"{prefix}.{next_yr}"
+
+    if not cg_raw:
+        to_cg = to_edu
+    elif re.search(r"(ปวช|ปวส|ทล\.บ)\.?\s*\d+", cg_raw):
+        to_cg = re.sub(r"(ปวช|ปวส|ทล\.บ)\.?\s*\d+", to_edu, cg_raw, count=1)
+    elif re.match(rf"^{yr}(\s*/)", cg_raw):
+        to_cg = re.sub(rf"^{yr}(\s*/)", rf"{next_yr}\1", cg_raw, count=1)
+    elif cg_raw == str(yr):
+        to_cg = str(next_yr)
+    else:
+        to_cg = to_edu
+
+    return {
+        "action": "PROMOTE",
+        "from_education_level": from_edu,
+        "to_education_level": to_edu,
+        "from_class_group": cg_raw,
+        "to_class_group": to_cg,
+        "from_year_level": yr,
+        "to_year_level": next_yr,
+    }
+
+
+class ReceiptNumberError(ValueError):
+    """Structured error for receipt number validation/conflict with suggested resolutions."""
+
+    def __init__(
+        self,
+        message: str,
+        reason: str = "DUPLICATE",
+        receipt_no: str = "",
+        suggested_next_no: str = "",
+        suggested_reset_no: str = "",
+        end_no: str = "",
+        count_needed: int = 1,
+    ):
+        super().__init__(message)
+        self.reason = reason
+        self.receipt_no = receipt_no
+        self.suggested_next_no = suggested_next_no
+        self.suggested_reset_no = suggested_reset_no
+        self.end_no = end_no
+        self.count_needed = count_needed
+
+
 class DatabaseManager:
     """
     High-Performance Database Manager for Suphanburi Vocational College (SPVC)
@@ -55,15 +193,16 @@ class DatabaseManager:
     - Full Student CRUD + Atomic Excel/CSV Bulk Import
     """
 
-    def __init__(self, db_path: str, database_url: str = ""):
-        self.db_path = db_path
+    def __init__(self, db_path: Optional[str] = None, database_url: str = ""):
+        self.db_path = db_path or get_db_path()
         self.database_url = (database_url or "").strip()
         self.engine = "postgresql" if (self.database_url.startswith("postgres") and psycopg2 is not None) else "sqlite"
         self.data_version: int = 0
         self._options_cache: Dict[str, List[str]] = {}
-        os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
+        os.makedirs(os.path.dirname(os.path.abspath(self.db_path)), exist_ok=True)
         self.initialize_schema()
         self.seed_defaults_if_empty()
+        self._ensure_academic_terms_and_enrollments()
 
     def invalidate_cache(self) -> None:
         """Clear cached options and bump data_version (e.g., after DB restore)."""
@@ -114,7 +253,9 @@ class DatabaseManager:
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     term_code TEXT UNIQUE NOT NULL,
                     term_name TEXT NOT NULL,
-                    is_current INTEGER DEFAULT 0
+                    academic_year TEXT NOT NULL DEFAULT '',
+                    is_current INTEGER DEFAULT 0,
+                    created_at TEXT NOT NULL DEFAULT ''
                 );
 
                 CREATE TABLE IF NOT EXISTS users (
@@ -143,7 +284,9 @@ class DatabaseManager:
                     total_fee REAL NOT NULL DEFAULT 0.0,
                     paid_amount REAL NOT NULL DEFAULT 0.0,
                     status TEXT NOT NULL DEFAULT 'UNPAID',
-                    phone TEXT DEFAULT ''
+                    phone TEXT DEFAULT '',
+                    academic_status TEXT NOT NULL DEFAULT 'ACTIVE',
+                    graduated_year TEXT NOT NULL DEFAULT ''
                 );
 
                 CREATE TABLE IF NOT EXISTS fee_catalog (
@@ -181,7 +324,7 @@ class DatabaseManager:
                     receipt_no TEXT UNIQUE NOT NULL,
                     book_no TEXT NOT NULL DEFAULT '7006',
                     receipt_date TEXT NOT NULL,
-                    term_code TEXT NOT NULL DEFAULT '1/2569',
+                    term_code TEXT NOT NULL DEFAULT '',
                     student_id INTEGER,
                     student_code TEXT NOT NULL,
                     snapshot_student_name TEXT NOT NULL,
@@ -248,7 +391,7 @@ class DatabaseManager:
                 CREATE TABLE IF NOT EXISTS student_course_registrations (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     student_code TEXT NOT NULL,
-                    term_code TEXT NOT NULL DEFAULT '2/2569',
+                    term_code TEXT NOT NULL DEFAULT '',
                     line_no INTEGER NOT NULL DEFAULT 1,
                     course_code TEXT NOT NULL,
                     course_name TEXT NOT NULL,
@@ -257,12 +400,36 @@ class DatabaseManager:
                     credits INTEGER NOT NULL DEFAULT 1
                 );
 
+                CREATE TABLE IF NOT EXISTS course_sets (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    set_name TEXT UNIQUE NOT NULL,
+                    class_level TEXT NOT NULL DEFAULT '',
+                    major TEXT NOT NULL DEFAULT '',
+                    academic_year TEXT NOT NULL DEFAULT '',
+                    description TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL DEFAULT ''
+                );
+
+                CREATE TABLE IF NOT EXISTS course_set_items (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    set_id INTEGER NOT NULL,
+                    line_no INTEGER NOT NULL DEFAULT 1,
+                    course_code TEXT NOT NULL,
+                    course_name TEXT NOT NULL,
+                    theory_hours INTEGER NOT NULL DEFAULT 0,
+                    practice_hours INTEGER NOT NULL DEFAULT 2,
+                    credits INTEGER NOT NULL DEFAULT 1,
+                    FOREIGN KEY(set_id) REFERENCES course_sets(id) ON DELETE CASCADE
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_master_options_cat ON master_options(category, sort_order);
                 CREATE INDEX IF NOT EXISTS idx_students_code_name ON students(student_code, full_name, class_group, status);
                 CREATE INDEX IF NOT EXISTS idx_students_dept_level ON students(education_level, faculty, major);
                 CREATE INDEX IF NOT EXISTS idx_students_status_fee ON students(status, total_fee, paid_amount);
                 CREATE INDEX IF NOT EXISTS idx_students_class_code ON students(class_group, student_code);
                 CREATE INDEX IF NOT EXISTS idx_students_major_code ON students(major, student_code);
+                CREATE INDEX IF NOT EXISTS idx_enrollments_term_stu ON student_enrollments(term_code, student_id);
+                CREATE INDEX IF NOT EXISTS idx_enrollments_term_status ON student_enrollments(term_code, payment_status);
                 CREATE INDEX IF NOT EXISTS idx_receipts_no_date ON receipts(receipt_no, receipt_date, status);
                 CREATE INDEX IF NOT EXISTS idx_receipts_status_amt ON receipts(status, net_total_amount);
                 CREATE INDEX IF NOT EXISTS idx_receipts_date_id ON receipts(receipt_date, id DESC);
@@ -270,10 +437,24 @@ class DatabaseManager:
                 CREATE INDEX IF NOT EXISTS idx_receipts_student ON receipts(student_code, term_code);
                 CREATE INDEX IF NOT EXISTS idx_receipt_items_rcp ON receipt_items(receipt_id, line_no);
                 CREATE INDEX IF NOT EXISTS idx_stu_course_reg ON student_course_registrations(student_code, term_code);
+                CREATE INDEX IF NOT EXISTS idx_course_set_items_set ON course_set_items(set_id, line_no);
                 """
             )
 
             # Safe schema migrations for existing SQLite files
+            term_cols = [r["name"] for r in conn.execute("PRAGMA table_info(academic_terms)").fetchall()]
+            if "academic_year" not in term_cols:
+                conn.execute("ALTER TABLE academic_terms ADD COLUMN academic_year TEXT NOT NULL DEFAULT ''")
+            if "created_at" not in term_cols:
+                conn.execute("ALTER TABLE academic_terms ADD COLUMN created_at TEXT NOT NULL DEFAULT ''")
+
+            stu_cols = [r["name"] for r in conn.execute("PRAGMA table_info(students)").fetchall()]
+            if "academic_status" not in stu_cols:
+                conn.execute("ALTER TABLE students ADD COLUMN academic_status TEXT NOT NULL DEFAULT 'ACTIVE'")
+            if "graduated_year" not in stu_cols:
+                conn.execute("ALTER TABLE students ADD COLUMN graduated_year TEXT NOT NULL DEFAULT ''")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_students_academic_status ON students(academic_status, education_level)")
+
             fee_cols = [r["name"] for r in conn.execute("PRAGMA table_info(fee_catalog)").fetchall()]
             if "curriculum_name" not in fee_cols:
                 conn.execute("ALTER TABLE fee_catalog ADD COLUMN curriculum_name TEXT DEFAULT 'หลักสูตรในระบบ-ปวช'")
@@ -332,6 +513,8 @@ class DatabaseManager:
             return list(opts)
 
     def add_option(self, category: str, value: str, actor: str = "admin", role: str = "ADMIN") -> bool:
+        if not SecurityManager.has_permission(role, "settings.manage"):
+            raise PermissionError("สิทธิ์ผู้ใช้งานของคุณไม่สามารถเพิ่มตัวเลือก Dropdown ของระบบได้")
         val = (value or "").strip()
         cat = (category or "").strip().upper()
         if not cat or not val:
@@ -350,6 +533,8 @@ class DatabaseManager:
     def update_option(
         self, category: str, old_value: str, new_value: str, actor: str = "admin", role: str = "ADMIN"
     ) -> bool:
+        if not SecurityManager.has_permission(role, "settings.manage"):
+            raise PermissionError("สิทธิ์ผู้ใช้งานของคุณไม่สามารถแก้ไขตัวเลือก Dropdown ของระบบได้")
         old_val = (old_value or "").strip()
         new_val = (new_value or "").strip()
         cat = (category or "").strip().upper()
@@ -372,6 +557,8 @@ class DatabaseManager:
         return True
 
     def delete_option(self, category: str, value: str, actor: str = "admin", role: str = "ADMIN") -> bool:
+        if not SecurityManager.has_permission(role, "settings.manage"):
+            raise PermissionError("สิทธิ์ผู้ใช้งานของคุณไม่สามารถลบตัวเลือก Dropdown ของระบบได้")
         val = (value or "").strip()
         cat = (category or "").strip().upper()
         with self._connect() as conn:
@@ -494,6 +681,9 @@ class DatabaseManager:
     # Default Seed Data Matching EX Screenshots (วิทยาลัยอาชีวศึกษาสุพรรณบุรี)
     # ------------------------------------------------------------------
     def seed_defaults_if_empty(self):
+        curr_be_int = int(get_current_buddhist_year())
+        default_term_1 = f"1/{curr_be_int}"
+        default_term_2 = f"2/{curr_be_int}"
         with self._connect() as conn:
             opt_cnt = conn.execute("SELECT COUNT(*) as c FROM master_options").fetchone()["c"]
             if opt_cnt == 0:
@@ -537,11 +727,11 @@ class DatabaseManager:
                     ("CLASS_LEVEL", "ปวส.2/2 (ทวิภาคี)", 9),
                     ("CLASS_LEVEL", "ทล.บ.1/1", 10),
                     ("CLASS_LEVEL", "ทล.บ.2/1", 11),
-                    # ภาค/ปีการศึกษา
-                    ("TERM", "1/2569", 1),
-                    ("TERM", "2/2569", 2),
-                    ("TERM", "ฤดูร้อน/2569", 3),
-                    ("TERM", "1/2570", 4),
+                    # ภาค/ปีการศึกษา (dynamic Buddhist Era year)
+                    ("TERM", f"1/{curr_be_int}", 1),
+                    ("TERM", f"2/{curr_be_int}", 2),
+                    ("TERM", f"ฤดูร้อน/{curr_be_int}", 3),
+                    ("TERM", f"1/{curr_be_int + 1}", 4),
                     # ตำแหน่งผู้รับเงิน
                     ("CASHIER_POSITION", "ครู", 1),
                     ("CASHIER_POSITION", "เจ้าหน้าที่การเงิน", 2),
@@ -557,11 +747,21 @@ class DatabaseManager:
                 users = [
                     ("admin", SecurityManager.hash_password("admin123"), "นางสาวสุพรรณี ศรีอาชีวะ", "ครู", "ADMIN", "งานการเงิน วิทยาลัยอาชีวศึกษาสุพรรณบุรี"),
                     ("finance", SecurityManager.hash_password("fin123"), "คุณกนกวรรณ รับชำระค่าเทอม", "เจ้าหน้าที่การเงิน", "FINANCE", "งานการเงิน วิทยาลัยอาชีวศึกษาสุพรรณบุรี"),
+                    ("auditor", SecurityManager.hash_password("audit123"), "นายตรวจสอบ ภายใน", "ผู้ตรวจสอบภายใน", "AUDITOR", "งานตรวจสอบภายใน วิทยาลัยอาชีวศึกษาสุพรรณบุรี"),
                 ]
                 conn.executemany(
                     "INSERT INTO users (username, password_hash, full_name, position, role, department) VALUES (?, ?, ?, ?, ?, ?)",
                     users,
                 )
+            else:
+                has_auditor = conn.execute(
+                    "SELECT 1 FROM users WHERE username = 'auditor' LIMIT 1"
+                ).fetchone()
+                if not has_auditor:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO users (username, password_hash, full_name, position, role, department) VALUES (?, ?, ?, ?, ?, ?)",
+                        ("auditor", SecurityManager.hash_password("audit123"), "นายตรวจสอบ ภายใน", "ผู้ตรวจสอบภายใน", "AUDITOR", "งานตรวจสอบภายใน วิทยาลัยอาชีวศึกษาสุพรรณบุรี"),
+                    )
 
             # Seed the 25+ Real SPVC Fee Items from EX (91700_0.jpg)
             fee_count = conn.execute("SELECT COUNT(*) as c FROM fee_catalog").fetchone()["c"]
@@ -644,7 +844,7 @@ class DatabaseManager:
                 today_iso = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 sample_rcp = [
                     (
-                        "700605433", "7006", today_iso, "1/2569", 1, "692020101",
+                        "700605433", "7006", today_iso, default_term_1, 1, "692020101",
                         "นายธนภัทร ศรีสุพรรณ", "ปวช.1", "ปวช.1/1", "บริหารธุรกิจ / พาณิชยกรรม", "การบัญชี",
                         950.0, 0.0, 950.0, thai_baht_text(950.0),
                         "เงินสด (Cash)", "", "", "admin", "นางสาวสุพรรณี ศรีอาชีวะ", "ครู", "ISSUED", "",
@@ -717,11 +917,11 @@ class DatabaseManager:
                      snapshot_student_name, snapshot_education_level, snapshot_class_group, snapshot_department, snapshot_major,
                      subtotal_amount, discount_amount, net_total_amount, amount_text_th,
                      payment_method, payment_ref, evidence_path, cashier_username, cashier_name, cashier_position, status, remark)
-                    VALUES ('700605308', '7006', '2026-10-30', '2/2569', ?, '69219100049',
+                    VALUES ('700605308', '7006', '2026-10-30', ?, ?, '69219100049',
                             'นางสาวปรันดา เจียศิริพันธ์', 'ปวช.1', 'ปวช.1', 'พาณิชยกรรม/บริหารธุรกิจ', 'เทคโนโลยีธุรกิจดิจิทัล',
                             1130.0, 0.0, 1130.0, ?, 'เงินสด (Cash)', '', '', 'admin', 'นางสาวสุพรรณี ศรีอาชีวะ', 'ครู', 'ISSUED', '')
                     """,
-                    (ex_stu_id, thai_baht_text(1130.0)),
+                    (default_term_2, ex_stu_id, thai_baht_text(1130.0)),
                 )
                 ex_rcp_id = cur_r.lastrowid
                 ex_items = [
@@ -770,16 +970,568 @@ class DatabaseManager:
                         """
                         INSERT INTO student_course_registrations
                         (student_code, term_code, line_no, course_code, course_name, theory_hours, practice_hours, credits)
-                        VALUES ('69219100049', '2/2569', ?, ?, ?, ?, ?, ?)
+                        VALUES ('69219100049', ?, ?, ?, ?, ?, ?, ?)
                         """,
-                        (ln_idx, ccode, cname, th, pr, cr),
+                        (default_term_2, ln_idx, ccode, cname, th, pr, cr),
                     )
+
+            # Seed reusable Course Sets (กลุ่ม/ชุดรายวิชาสำหรับใช้ซ้ำทั้งห้อง) if empty
+            set_cnt = conn.execute("SELECT COUNT(*) as c FROM course_sets").fetchone()["c"]
+            if set_cnt == 0:
+                now_ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                byear_str = str(curr_be_int)
+                default_sets = [
+                    (
+                        f"ปวช.1 เทคโนโลยีธุรกิจดิจิทัล ปี {byear_str}",
+                        "ปวช.1",
+                        "เทคโนโลยีธุรกิจดิจิทัล",
+                        byear_str,
+                        "ชุดรายวิชามาตรฐานหลักสูตรต้นฉบับ 11 วิชา (19 หน่วยกิต)",
+                        [(c[0], c[1], c[2], c[3], c[4]) for c in ex_courses],
+                    ),
+                    (
+                        f"ปวช.1 คอมพิวเตอร์โปรแกรมเมอร์ ปี {byear_str}",
+                        "ปวช.1",
+                        "เทคโนโลยีสารสนเทศ",
+                        byear_str,
+                        "ชุดรายวิชาพื้นฐานและคอมพิวเตอร์สำหรับสาขาคอมพิวเตอร์โปรแกรมเมอร์",
+                        [
+                            ("20000-1102", "ภาษาไทยเพื่ออาชีพ", 0, 2, 1),
+                            ("20000-1203", "การฟังและการพูดภาษาอังกฤษ", 0, 2, 1),
+                            ("20000-1501", "หน้าที่พลเมืองและศีลธรรม", 2, 0, 2),
+                            ("20001-1005", "การใช้เทคโนโลยีดิจิทัลเพื่ออาชีพ", 2, 2, 3),
+                            ("21910-2009", "คณิตศาสตร์คอมพิวเตอร์", 1, 2, 2),
+                            ("21910-2004", "โปรแกรมประมวลผลคำ", 1, 2, 2),
+                            ("21910-2005", "โปรแกรมตารางคำนวณ", 1, 2, 2),
+                            ("20000-2002", "กิจกรรมลูกเสือวิสามัญ 2", 0, 2, 0),
+                        ],
+                    ),
+                ]
+                for s_name, s_cls, s_maj, s_yr, s_desc, s_items in default_sets:
+                    cur_set = conn.execute(
+                        """
+                        INSERT OR IGNORE INTO course_sets (set_name, class_level, major, academic_year, description, created_at)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        (s_name, s_cls, s_maj, s_yr, s_desc, now_ts),
+                    )
+                    if cur_set.lastrowid:
+                        sid = int(cur_set.lastrowid)
+                        conn.executemany(
+                            """
+                            INSERT INTO course_set_items
+                            (set_id, line_no, course_code, course_name, theory_hours, practice_hours, credits)
+                            VALUES (?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            [(sid, idx, it[0], it[1], it[2], it[3], it[4]) for idx, it in enumerate(s_items, start=1)],
+                        )
             conn.commit()
 
         with self._connect() as conn:
             a_count = conn.execute("SELECT COUNT(*) as c FROM audit_logs").fetchone()["c"]
         if a_count == 0:
             self.log_audit("SYSTEM", "SYSTEM", "SYSTEM_INIT", "DATABASE", "Initialized SPVC Smart Receipt Database.")
+
+    # ------------------------------------------------------------------
+    # Academic Terms & Per-Term Student Enrollments
+    # ------------------------------------------------------------------
+    def _get_active_term_code_conn(self, conn: sqlite3.Connection) -> str:
+        row = conn.execute(
+            "SELECT term_code FROM academic_terms WHERE is_current = 1 ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        if row and str(row["term_code"] or "").strip():
+            return str(row["term_code"]).strip()
+        any_row = conn.execute("SELECT term_code FROM academic_terms ORDER BY id DESC LIMIT 1").fetchone()
+        if any_row and str(any_row["term_code"] or "").strip():
+            return str(any_row["term_code"]).strip()
+        return get_default_term(1)
+
+    def _ensure_term_exists_conn(
+        self,
+        conn: sqlite3.Connection,
+        term_code: str,
+        is_current: int = 0,
+        term_name: Optional[str] = None,
+        academic_year: Optional[str] = None,
+    ) -> str:
+        clean_term = (term_code or "").strip() or get_default_term(1)
+        eff_year = (str(academic_year).strip() if academic_year else "") or extract_academic_year_from_term(clean_term)
+        eff_name = (term_name or "").strip() or f"ภาคเรียนที่ {clean_term}"
+        now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        existing = conn.execute("SELECT id, is_current FROM academic_terms WHERE term_code = ?", (clean_term,)).fetchone()
+        if not existing:
+            conn.execute(
+                """
+                INSERT INTO academic_terms (term_code, term_name, academic_year, is_current, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (clean_term, eff_name, eff_year, int(is_current), now_str),
+            )
+        else:
+            if is_current:
+                conn.execute(
+                    "UPDATE academic_terms SET is_current = 1, term_name = COALESCE(NULLIF(?, ''), term_name), academic_year = COALESCE(NULLIF(?, ''), academic_year) WHERE term_code = ?",
+                    (eff_name if term_name else "", eff_year, clean_term),
+                )
+        conn.execute(
+            "INSERT OR IGNORE INTO master_options (category, option_value) VALUES ('TERM', ?)",
+            (clean_term,),
+        )
+        return clean_term
+
+    def _ensure_enrollment_conn(
+        self,
+        conn: sqlite3.Connection,
+        stu_row: Any,
+        term_code: str,
+        initial_paid: Optional[float] = None,
+        default_fee: Optional[float] = None,
+    ) -> sqlite3.Row:
+        s_id = int(stu_row["id"])
+        existing = conn.execute(
+            "SELECT * FROM student_enrollments WHERE student_id = ? AND term_code = ?",
+            (s_id, term_code),
+        ).fetchone()
+        if existing:
+            return existing
+
+        fee = round(float(default_fee if default_fee is not None else (stu_row["total_fee"] or 0.0)), 2)
+        paid = round(float(initial_paid if initial_paid is not None else 0.0), 2)
+        bal = max(0.0, round(fee - paid, 2))
+        p_status = _compute_payment_status(paid, fee)
+        credits = int(stu_row["registered_credits"] or 20)
+
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO student_enrollments
+            (student_id, term_code, registered_credits, total_fee, discount_amount, net_fee, paid_amount, balance_amount, payment_status, note)
+            VALUES (?, ?, ?, ?, 0.0, ?, ?, ?, ?, '')
+            """,
+            (s_id, term_code, credits, fee, fee, paid, bal, p_status),
+        )
+        return conn.execute(
+            "SELECT * FROM student_enrollments WHERE student_id = ? AND term_code = ?",
+            (s_id, term_code),
+        ).fetchone()
+
+    def _sync_students_mirror_conn(self, conn: sqlite3.Connection, active_term: str, update_total_fee: bool = False) -> None:
+        """Keep legacy students.paid_amount / students.status synced to the active term's student_enrollments."""
+        rows = conn.execute(
+            """
+            SELECT se.student_id, se.total_fee, se.paid_amount, se.payment_status
+            FROM student_enrollments se
+            INNER JOIN students s ON s.id = se.student_id
+            WHERE se.term_code = ? AND COALESCE(s.academic_status, 'ACTIVE') = 'ACTIVE'
+            """,
+            (active_term,),
+        ).fetchall()
+        if update_total_fee:
+            conn.executemany(
+                "UPDATE students SET total_fee = ?, paid_amount = ?, status = ? WHERE id = ?",
+                [(float(r["total_fee"] or 0.0), float(r["paid_amount"] or 0.0), str(r["payment_status"] or "UNPAID"), int(r["student_id"])) for r in rows],
+            )
+        else:
+            conn.executemany(
+                "UPDATE students SET paid_amount = ?, status = ? WHERE id = ?",
+                [(float(r["paid_amount"] or 0.0), str(r["payment_status"] or "UNPAID"), int(r["student_id"])) for r in rows],
+            )
+
+    def _ensure_academic_terms_and_enrollments_conn(self, conn: sqlite3.Connection) -> str:
+        """
+        Idempotently ensures:
+        1. At least one active academic_terms row exists (is_current = 1).
+        2. Any term_code referenced by historical receipts exists in academic_terms.
+        3. All active students have a student_enrollments row for the active term (backfilling existing
+           students.paid_amount / students.status without losing any payment history).
+        4. Any historical receipts for non-active terms are reflected in student_enrollments if missing.
+        """
+        cur_row = conn.execute(
+            "SELECT term_code FROM academic_terms WHERE is_current = 1 ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        if cur_row and str(cur_row["term_code"] or "").strip():
+            active_term = str(cur_row["term_code"]).strip()
+        else:
+            any_row = conn.execute("SELECT id, term_code FROM academic_terms ORDER BY id DESC LIMIT 1").fetchone()
+            if any_row and str(any_row["term_code"] or "").strip():
+                active_term = str(any_row["term_code"]).strip()
+                conn.execute("UPDATE academic_terms SET is_current = 1 WHERE id = ?", (any_row["id"],))
+            else:
+                active_term = get_default_term(1)
+                self._ensure_term_exists_conn(conn, active_term, is_current=1)
+
+        # Ensure all distinct receipt term_codes exist in academic_terms
+        rcp_terms = conn.execute(
+            "SELECT DISTINCT term_code FROM receipts WHERE term_code IS NOT NULL AND TRIM(term_code) != ''"
+        ).fetchall()
+        for rt in rcp_terms:
+            tc = str(rt["term_code"]).strip()
+            if tc:
+                self._ensure_term_exists_conn(conn, tc, is_current=1 if tc == active_term else 0)
+
+        # Backfill active term enrollments for active students missing a row (preserving students.paid_amount/status)
+        missing_students = conn.execute(
+            """
+            SELECT s.*
+            FROM students s
+            LEFT JOIN student_enrollments se
+              ON se.student_id = s.id AND se.term_code = ?
+            WHERE se.id IS NULL AND COALESCE(s.academic_status, 'ACTIVE') = 'ACTIVE'
+            """,
+            (active_term,),
+        ).fetchall()
+        for stu in missing_students:
+            fee = round(float(stu["total_fee"] or 0.0), 2)
+            paid = round(float(stu["paid_amount"] or 0.0), 2)
+            bal = max(0.0, round(fee - paid, 2))
+            p_status = str(stu["status"] or "").strip().upper()
+            if p_status not in ("PAID", "PARTIAL", "UNPAID"):
+                p_status = _compute_payment_status(paid, fee)
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO student_enrollments
+                (student_id, term_code, registered_credits, total_fee, discount_amount, net_fee, paid_amount, balance_amount, payment_status, note)
+                VALUES (?, ?, ?, ?, 0.0, ?, ?, ?, ?, '')
+                """,
+                (int(stu["id"]), active_term, int(stu["registered_credits"] or 20), fee, fee, paid, bal, p_status),
+            )
+
+        # Backfill non-active term enrollments for students who already have receipts in those terms
+        other_term_sums = conn.execute(
+            """
+            SELECT r.student_id, r.term_code,
+                   COALESCE(SUM(CASE WHEN r.status = 'ISSUED' THEN r.net_total_amount ELSE 0.0 END), 0.0) AS paid_sum,
+                   s.total_fee, s.registered_credits
+            FROM receipts r
+            INNER JOIN students s ON s.id = r.student_id
+            LEFT JOIN student_enrollments se
+              ON se.student_id = r.student_id AND se.term_code = r.term_code
+            WHERE r.student_id IS NOT NULL
+              AND r.term_code IS NOT NULL
+              AND TRIM(r.term_code) != ''
+              AND r.term_code != ?
+              AND se.id IS NULL
+            GROUP BY r.student_id, r.term_code
+            """,
+            (active_term,),
+        ).fetchall()
+        for row in other_term_sums:
+            fee = round(float(row["total_fee"] or 0.0), 2)
+            paid = round(float(row["paid_sum"] or 0.0), 2)
+            bal = max(0.0, round(fee - paid, 2))
+            p_status = _compute_payment_status(paid, fee)
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO student_enrollments
+                (student_id, term_code, registered_credits, total_fee, discount_amount, net_fee, paid_amount, balance_amount, payment_status, note)
+                VALUES (?, ?, ?, ?, 0.0, ?, ?, ?, ?, '')
+                """,
+                (int(row["student_id"]), str(row["term_code"]).strip(), int(row["registered_credits"] or 20), fee, fee, paid, bal, p_status),
+            )
+
+        return active_term
+
+    def _ensure_academic_terms_and_enrollments(self) -> str:
+        with self._connect() as conn:
+            active_term = self._ensure_academic_terms_and_enrollments_conn(conn)
+            conn.commit()
+        return active_term
+
+    def get_active_term_code(self) -> str:
+        with self._connect() as conn:
+            return self._get_active_term_code_conn(conn)
+
+    def get_active_term(self) -> Dict[str, Any]:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM academic_terms WHERE is_current = 1 ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            if not row:
+                active_code = self._ensure_academic_terms_and_enrollments_conn(conn)
+                conn.commit()
+                row = conn.execute(
+                    "SELECT * FROM academic_terms WHERE term_code = ? LIMIT 1", (active_code,)
+                ).fetchone()
+            d = dict(row)
+            if not d.get("academic_year"):
+                d["academic_year"] = extract_academic_year_from_term(d.get("term_code", ""))
+            return d
+
+    def list_academic_terms(self) -> List[Dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT
+                    t.id,
+                    t.term_code,
+                    t.term_name,
+                    t.academic_year,
+                    t.is_current,
+                    t.created_at,
+                    COUNT(se.id) AS enrolled_count,
+                    COALESCE(SUM(CASE WHEN se.payment_status = 'PAID' THEN 1 ELSE 0 END), 0) AS paid_count,
+                    COALESCE(SUM(CASE WHEN se.payment_status = 'PARTIAL' THEN 1 ELSE 0 END), 0) AS partial_count,
+                    COALESCE(SUM(CASE WHEN se.payment_status = 'UNPAID' THEN 1 ELSE 0 END), 0) AS unpaid_count
+                FROM academic_terms t
+                LEFT JOIN student_enrollments se ON se.term_code = t.term_code
+                GROUP BY t.id, t.term_code, t.term_name, t.academic_year, t.is_current, t.created_at
+                ORDER BY t.is_current DESC, t.id DESC
+                """
+            ).fetchall()
+            result = []
+            for r in rows:
+                d = dict(r)
+                if not d.get("academic_year"):
+                    d["academic_year"] = extract_academic_year_from_term(d.get("term_code", ""))
+                result.append(d)
+            return result
+
+    def open_new_academic_term(
+        self,
+        term_code: str,
+        academic_year: Optional[str] = None,
+        default_fee: Optional[float] = None,
+        term_name: Optional[str] = None,
+        actor: str = "admin",
+        role: str = "ADMIN",
+    ) -> Dict[str, Any]:
+        """
+        Opens and activates a new academic term atomically:
+        - Preserves all past terms' student_enrollments and receipts untouched.
+        - Inserts/activates the academic_terms row (is_current = 1) and adds TERM dropdown option.
+        - Creates fresh UNPAID (paid_amount = 0) student_enrollments for all ACTIVE (non-graduated) students
+          who do not already have an enrollment for this term.
+        - Syncs legacy students.paid_amount / students.status mirrors to the newly active term.
+        """
+        if not SecurityManager.has_permission(role, "students.manage"):
+            raise PermissionError("สิทธิ์ผู้ใช้งานของคุณไม่สามารถเปิดภาคเรียนใหม่ได้")
+        clean_term = (term_code or "").strip()
+        if not clean_term:
+            raise ValueError("กรุณาระบุภาคเรียนที่ต้องการเปิดใหม่ (เช่น 2/2569 หรือ 1/2570)")
+
+        eff_year = (str(academic_year).strip() if academic_year else "") or extract_academic_year_from_term(clean_term)
+        eff_name = (term_name or "").strip() or f"ภาคเรียนที่ {clean_term}"
+        now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+        created_count = 0
+        existing_count = 0
+        active_count = 0
+        skipped_graduated = 0
+
+        with self._connect() as conn:
+            conn.execute("BEGIN TRANSACTION;")
+            try:
+                previous_term = self._ensure_academic_terms_and_enrollments_conn(conn)
+
+                conn.execute("UPDATE academic_terms SET is_current = 0")
+                existing_term = conn.execute(
+                    "SELECT id FROM academic_terms WHERE term_code = ?", (clean_term,)
+                ).fetchone()
+                if existing_term:
+                    conn.execute(
+                        """
+                        UPDATE academic_terms
+                        SET term_name = ?, academic_year = ?, is_current = 1
+                        WHERE term_code = ?
+                        """,
+                        (eff_name, eff_year, clean_term),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        INSERT INTO academic_terms (term_code, term_name, academic_year, is_current, created_at)
+                        VALUES (?, ?, ?, 1, ?)
+                        """,
+                        (clean_term, eff_name, eff_year, now_str),
+                    )
+
+                conn.execute(
+                    "INSERT OR IGNORE INTO master_options (category, option_value) VALUES ('TERM', ?)",
+                    (clean_term,),
+                )
+
+                skipped_graduated = int(
+                    conn.execute(
+                        "SELECT COUNT(*) AS c FROM students WHERE COALESCE(academic_status, 'ACTIVE') != 'ACTIVE'"
+                    ).fetchone()["c"]
+                    or 0
+                )
+
+                active_students = conn.execute(
+                    "SELECT * FROM students WHERE COALESCE(academic_status, 'ACTIVE') = 'ACTIVE'"
+                ).fetchall()
+                active_count = len(active_students)
+
+                for stu in active_students:
+                    existing_enr = conn.execute(
+                        "SELECT id FROM student_enrollments WHERE student_id = ? AND term_code = ?",
+                        (int(stu["id"]), clean_term),
+                    ).fetchone()
+                    if existing_enr:
+                        existing_count += 1
+                    else:
+                        fee = round(float(default_fee if default_fee is not None else (stu["total_fee"] or 0.0)), 2)
+                        p_status = _compute_payment_status(0.0, fee)
+                        bal = max(0.0, fee)
+                        conn.execute(
+                            """
+                            INSERT INTO student_enrollments
+                            (student_id, term_code, registered_credits, total_fee, discount_amount, net_fee, paid_amount, balance_amount, payment_status, note)
+                            VALUES (?, ?, ?, ?, 0.0, ?, 0.0, ?, ?, '')
+                            """,
+                            (int(stu["id"]), clean_term, int(stu["registered_credits"] or 20), fee, fee, bal, p_status),
+                        )
+                        created_count += 1
+
+                self._sync_students_mirror_conn(conn, clean_term, update_total_fee=(default_fee is not None))
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+
+        self._options_cache.pop("TERM", None)
+        self.data_version += 1
+        self.log_audit(
+            actor,
+            role,
+            "TERM_OPENED",
+            clean_term,
+            f"Opened academic term {clean_term} (year {eff_year}): {created_count} new UNPAID enrollments, {existing_count} preserved, {skipped_graduated} graduated skipped.",
+        )
+
+        return {
+            "term_code": clean_term,
+            "term_name": eff_name,
+            "academic_year": eff_year,
+            "previous_term": previous_term,
+            "created_enrollments": created_count,
+            "existing_enrollments": existing_count,
+            "active_students": active_count,
+            "skipped_graduated": skipped_graduated,
+        }
+
+    def switch_active_term(
+        self,
+        term_code: str,
+        create_if_missing: bool = True,
+        actor: str = "admin",
+        role: str = "ADMIN",
+    ) -> Dict[str, Any]:
+        """Switches the active term and syncs students.paid_amount / students.status to that term's enrollment state."""
+        if not SecurityManager.has_permission(role, "students.manage"):
+            raise PermissionError("สิทธิ์ผู้ใช้งานของคุณไม่สามารถเปลี่ยนภาคเรียนปัจจุบันได้")
+        clean_term = (term_code or "").strip()
+        if not clean_term:
+            raise ValueError("กรุณาระบุภาคเรียนที่ต้องการเปลี่ยน")
+
+        if create_if_missing:
+            return self.open_new_academic_term(term_code=clean_term, actor=actor, role=role)
+
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM academic_terms WHERE term_code = ?", (clean_term,)).fetchone()
+            if not row:
+                raise ValueError(f"ไม่พบภาคเรียน '{clean_term}' ในระบบ")
+            previous_term = self._get_active_term_code_conn(conn)
+            conn.execute("UPDATE academic_terms SET is_current = 0")
+            conn.execute("UPDATE academic_terms SET is_current = 1 WHERE term_code = ?", (clean_term,))
+            self._sync_students_mirror_conn(conn, clean_term, update_total_fee=False)
+            conn.commit()
+            eff_name = str(row["term_name"] or f"ภาคเรียนที่ {clean_term}")
+            eff_year = str(row["academic_year"] or extract_academic_year_from_term(clean_term))
+
+        self.data_version += 1
+        self.log_audit(actor, role, "TERM_SWITCHED", clean_term, f"Switched active term from {previous_term} to {clean_term}")
+        return {
+            "term_code": clean_term,
+            "term_name": eff_name,
+            "academic_year": eff_year,
+            "previous_term": previous_term,
+            "created_enrollments": 0,
+            "existing_enrollments": 0,
+            "active_students": 0,
+            "skipped_graduated": 0,
+        }
+
+    def get_student_enrollment(self, student_code: str, term_code: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        clean_code = (student_code or "").strip()
+        if not clean_code:
+            return None
+        with self._connect() as conn:
+            eff_term = (term_code or "").strip() or self._get_active_term_code_conn(conn)
+            row = conn.execute(
+                """
+                SELECT se.*, s.student_code, s.full_name, s.education_level, s.class_group, s.academic_status
+                FROM student_enrollments se
+                INNER JOIN students s ON s.id = se.student_id
+                WHERE s.student_code = ? AND se.term_code = ?
+                LIMIT 1
+                """,
+                (clean_code, eff_term),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def get_student_enrollments(self, student_code: str) -> List[Dict[str, Any]]:
+        clean_code = (student_code or "").strip()
+        if not clean_code:
+            return []
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT se.*, s.student_code, s.full_name, COALESCE(t.is_current, 0) AS is_current_term
+                FROM student_enrollments se
+                INNER JOIN students s ON s.id = se.student_id
+                LEFT JOIN academic_terms t ON t.term_code = se.term_code
+                WHERE s.student_code = ?
+                ORDER BY se.id DESC
+                """,
+                (clean_code,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def recalculate_student_enrollment(
+        self, student_code: str, term_code: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        """Recalculates a student's paid_amount/balance/payment_status for a term from ISSUED receipts."""
+        clean_code = (student_code or "").strip()
+        if not clean_code:
+            return None
+        with self._connect() as conn:
+            stu = conn.execute("SELECT * FROM students WHERE student_code = ? LIMIT 1", (clean_code,)).fetchone()
+            if not stu:
+                return None
+            active_term = self._get_active_term_code_conn(conn)
+            eff_term = (term_code or "").strip() or active_term
+            enr = self._ensure_enrollment_conn(conn, stu, eff_term)
+            paid_row = conn.execute(
+                """
+                SELECT COALESCE(SUM(net_total_amount), 0.0) AS paid_sum
+                FROM receipts
+                WHERE student_id = ? AND term_code = ? AND status = 'ISSUED'
+                """,
+                (int(stu["id"]), eff_term),
+            ).fetchone()
+            new_paid = round(float(paid_row["paid_sum"] or 0.0), 2)
+            eff_fee = round(float(enr["net_fee"] if enr["net_fee"] is not None else enr["total_fee"]), 2)
+            new_bal = max(0.0, round(eff_fee - new_paid, 2))
+            new_st = _compute_payment_status(new_paid, eff_fee)
+            conn.execute(
+                """
+                UPDATE student_enrollments
+                SET paid_amount = ?, balance_amount = ?, payment_status = ?
+                WHERE student_id = ? AND term_code = ?
+                """,
+                (new_paid, new_bal, new_st, int(stu["id"]), eff_term),
+            )
+            if eff_term == active_term and str(stu["academic_status"] or "ACTIVE") == "ACTIVE":
+                conn.execute(
+                    "UPDATE students SET paid_amount = ?, status = ? WHERE id = ?",
+                    (new_paid, new_st, int(stu["id"])),
+                )
+            conn.commit()
+            updated = conn.execute(
+                "SELECT * FROM student_enrollments WHERE student_id = ? AND term_code = ?",
+                (int(stu["id"]), eff_term),
+            ).fetchone()
+            return dict(updated) if updated else None
 
     # ------------------------------------------------------------------
     # Fee Catalog Management (Grouped by 6 Curricula from EX)
@@ -809,6 +1561,8 @@ class DatabaseManager:
         curriculum_name: str = "หลักสูตรในระบบ-ปวช",
         default_credits: float = 0.0,
     ) -> bool:
+        if not SecurityManager.has_permission(role, "settings.manage"):
+            raise PermissionError("สิทธิ์ผู้ใช้งานของคุณไม่สามารถแก้ไขรายการค่าธรรมเนียมได้")
         name_clean = (fee_name or "").strip()
         if not name_clean:
             raise ValueError("กรุณาระบุชื่อรายการค่าธรรมเนียม")
@@ -843,6 +1597,8 @@ class DatabaseManager:
         return True
 
     def delete_fee_item(self, fee_code: str, actor: str = "admin", role: str = "ADMIN") -> bool:
+        if not SecurityManager.has_permission(role, "settings.manage"):
+            raise PermissionError("สิทธิ์ผู้ใช้งานของคุณไม่สามารถลบรายการค่าธรรมเนียมได้")
         with self._connect() as conn:
             conn.execute("DELETE FROM fee_catalog WHERE fee_code = ?", (fee_code.strip(),))
             conn.commit()
@@ -927,6 +1683,71 @@ class DatabaseManager:
         next_num_str = f"{next_int:0{pad_len}d}"
         return f"{eff_prefix}{next_num_str}"
 
+    def _suggest_receipt_numbers(
+        self,
+        conn: Optional[sqlite3.Connection],
+        receipt_no: str,
+        count_needed: int = 1,
+        receipt_prefix: str = "",
+        start_no: str = "",
+    ) -> Tuple[str, str]:
+        """Compute (suggested_next_no, suggested_reset_no) avoiding existing receipt numbers."""
+        pfx, num_str = split_receipt_prefix_and_number((receipt_no or "").strip())
+        if not pfx and receipt_prefix:
+            pfx = receipt_prefix.strip()
+        if not num_str and start_no:
+            s_pfx, s_num = split_receipt_prefix_and_number(start_no.strip())
+            pfx = pfx or s_pfx
+            num_str = s_num
+
+        pad_len = len(num_str) if (num_str and num_str.isdigit()) else 5
+        needed = max(1, int(count_needed or 1))
+        used_ints = set()
+        max_seen = 0
+
+        def _scan(c: sqlite3.Connection) -> None:
+            nonlocal max_seen
+            if pfx:
+                rows = c.execute(
+                    "SELECT receipt_no FROM receipts WHERE receipt_no LIKE ?",
+                    (f"{pfx}%",),
+                ).fetchall()
+                for r in rows:
+                    suffix = str(r["receipt_no"]).strip()[len(pfx):]
+                    m = re.match(r"^(\d+)$", suffix)
+                    if m:
+                        val = int(m.group(1))
+                        used_ints.add(val)
+                        if val > max_seen:
+                            max_seen = val
+            else:
+                rows = c.execute(
+                    "SELECT receipt_no FROM receipts WHERE receipt_no GLOB '[0-9]*'"
+                ).fetchall()
+                for r in rows:
+                    s = str(r["receipt_no"]).strip()
+                    if s.isdigit():
+                        val = int(s)
+                        used_ints.add(val)
+                        if val > max_seen:
+                            max_seen = val
+
+        if conn is not None:
+            _scan(conn)
+        else:
+            with self._connect() as tmp_conn:
+                _scan(tmp_conn)
+
+        next_start = max(1, max_seen + 1)
+        suggested_next = f"{pfx}{next_start:0{pad_len}d}"
+
+        reset_start = 1
+        while any((reset_start + i) in used_ints for i in range(needed)):
+            reset_start += 1
+        suggested_reset = f"{pfx}{reset_start:0{pad_len}d}"
+
+        return suggested_next, suggested_reset
+
     def _normalize_line_items(self, line_items: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], float, float, float]:
         if not line_items:
             raise ValueError("กรุณาเพิ่มรายการค่าธรรมเนียมในใบเสร็จอย่างน้อย 1 รายการ")
@@ -980,6 +1801,123 @@ class DatabaseManager:
 
         return normalized_items, subtotal, total_discount, net_total
 
+    def _insert_receipt_record_conn(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        receipt_no: str,
+        book_no: str,
+        receipt_date: str,
+        term_code: str,
+        student_id: Optional[int],
+        student_code: str,
+        student_name: str,
+        education_level: str,
+        class_group: str,
+        department: str,
+        major: str,
+        subtotal: float,
+        discount: float,
+        net_total: float,
+        baht_text: str,
+        payment_method: str,
+        payment_ref: str,
+        evidence_path: str,
+        actor: str,
+        cashier_name: str,
+        cashier_position: str,
+        remark: str,
+        normalized_items: List[Dict[str, Any]],
+    ) -> int:
+        """Inserts a receipt header and its line items into an active transaction and returns receipt_id."""
+        cur = conn.execute(
+            """
+            INSERT INTO receipts
+            (receipt_no, book_no, receipt_date, term_code, student_id, student_code,
+             snapshot_student_name, snapshot_education_level, snapshot_class_group, snapshot_department, snapshot_major,
+             subtotal_amount, discount_amount, net_total_amount, amount_text_th,
+             payment_method, payment_ref, evidence_path, cashier_username, cashier_name, cashier_position, status, remark)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ISSUED', ?)
+            """,
+            (
+                receipt_no,
+                book_no,
+                receipt_date,
+                term_code,
+                student_id,
+                student_code,
+                student_name,
+                education_level,
+                class_group,
+                department,
+                major,
+                subtotal,
+                discount,
+                net_total,
+                baht_text,
+                payment_method,
+                payment_ref,
+                evidence_path,
+                actor,
+                cashier_name,
+                cashier_position,
+                remark,
+            ),
+        )
+        receipt_id = int(cur.lastrowid)
+        conn.executemany(
+            """
+            INSERT INTO receipt_items
+            (receipt_id, line_no, fee_code, curriculum_name, item_name, quantity, unit_price, discount, line_total)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    receipt_id,
+                    it["line_no"],
+                    it["fee_code"],
+                    it["curriculum_name"],
+                    it["item_name"],
+                    it["quantity"],
+                    it["unit_price"],
+                    it["discount"],
+                    it["line_total"],
+                )
+                for it in normalized_items
+            ],
+        )
+        return receipt_id
+
+    @staticmethod
+    def _apply_student_payment_conn(
+        conn: sqlite3.Connection,
+        *,
+        student_id: int,
+        term_code: str,
+        active_term: str,
+        old_paid: float,
+        added_amount: float,
+        total_fee: float,
+    ) -> Tuple[float, float, str]:
+        """Updates student_enrollments (and legacy students mirror when term_code == active_term)."""
+        new_paid = round(old_paid + added_amount, 2)
+        new_status = _compute_payment_status(new_paid, total_fee)
+        new_balance = max(0.0, round(total_fee - new_paid, 2))
+        conn.execute(
+            """
+            UPDATE student_enrollments
+            SET paid_amount = ?, balance_amount = ?, payment_status = ?
+            WHERE student_id = ? AND term_code = ?
+            """,
+            (new_paid, new_balance, new_status, student_id, term_code),
+        )
+        if term_code == active_term:
+            conn.execute(
+                "UPDATE students SET paid_amount = ?, status = ? WHERE id = ?",
+                (new_paid, new_status, student_id),
+            )
+        return new_paid, new_balance, new_status
+
     def issue_flexible_receipt(
         self,
         student_code: str,
@@ -988,7 +1926,7 @@ class DatabaseManager:
         actor: str,
         cashier_name: str,
         role: str = "FINANCE",
-        term_code: str = "1/2569",
+        term_code: Optional[str] = None,
         book_no: str = "7006",
         receipt_prefix: str = "",
         receipt_no_override: str = "",
@@ -1005,6 +1943,8 @@ class DatabaseManager:
         start_no: str = "700605433",
         end_no: str = "700999999",
     ) -> Dict[str, Any]:
+        if not SecurityManager.has_permission(role, "students.pay"):
+            raise PermissionError("สิทธิ์ผู้ใช้งานของคุณไม่สามารถออกใบเสร็จรับเงินได้")
         normalized_items, subtotal, total_discount, net_total = self._normalize_line_items(line_items)
 
         baht_str = thai_baht_text(net_total)
@@ -1013,11 +1953,36 @@ class DatabaseManager:
         r_override = (receipt_no_override or "").strip()
         receipt_no = r_override if r_override else self.get_next_receipt_no(receipt_prefix, start_no, end_no)
 
+        if not receipt_no:
+            sug_next, sug_reset = self._suggest_receipt_numbers(
+                None, start_no, count_needed=1, receipt_prefix=receipt_prefix, start_no=start_no
+            )
+            raise ReceiptNumberError(
+                "กรุณาระบุเลขที่ใบเสร็จรับเงิน",
+                reason="EMPTY",
+                receipt_no="",
+                suggested_next_no=sug_next,
+                suggested_reset_no=sug_reset,
+                end_no=end_no,
+                count_needed=1,
+            )
+
         _, r_num = split_receipt_prefix_and_number(receipt_no)
         _, e_num = split_receipt_prefix_and_number(end_no)
         if r_num.isdigit() and e_num.isdigit() and int(e_num) > 0:
             if int(r_num) > int(e_num):
-                raise ValueError(f"เลขที่ใบเสร็จ {receipt_no} เกินช่วงเลขที่ใบเสร็จสิ้นสุด ({end_no}) ที่ตั้งค่าไว้ กรุณาขยายช่วงเลขใบเสร็จในหน้าตั้งค่า")
+                sug_next, sug_reset = self._suggest_receipt_numbers(
+                    None, receipt_no, count_needed=1, receipt_prefix=receipt_prefix, start_no=start_no
+                )
+                raise ReceiptNumberError(
+                    f"เลขที่ใบเสร็จ {receipt_no} เกินช่วงเลขที่ใบเสร็จสิ้นสุด ({end_no}) ที่ตั้งค่าไว้ กรุณาขยายช่วงเลขใบเสร็จในหน้าตั้งค่า",
+                    reason="OUT_OF_RANGE",
+                    receipt_no=receipt_no,
+                    suggested_next_no=sug_next,
+                    suggested_reset_no=sug_reset,
+                    end_no=end_no,
+                    count_needed=1,
+                )
 
         s_code_in = (student_code or "").strip()
         custom_payer = (custom_payer_name or "").strip()
@@ -1028,7 +1993,12 @@ class DatabaseManager:
         rem_clean = (remark or "").strip()
 
         with self._connect() as conn:
+            active_term = self._get_active_term_code_conn(conn)
+            eff_term = (term_code or "").strip() or active_term
+            self._ensure_term_exists_conn(conn, eff_term, is_current=1 if eff_term == active_term else 0)
+
             stu = conn.execute("SELECT * FROM students WHERE student_code = ?", (s_code_in,)).fetchone() if s_code_in else None
+            enr = None
             if stu:
                 s_id = stu["id"]
                 s_code = stu["student_code"]
@@ -1037,8 +2007,14 @@ class DatabaseManager:
                 s_cls = custom_class_clean or stu["class_group"]
                 s_dept = custom_faculty_clean or stu["faculty"]
                 s_maj = custom_major_clean or stu["major"]
-                old_paid = float(stu["paid_amount"] or 0.0)
-                total_fee = float(stu["total_fee"] or 0.0)
+                enr = self._ensure_enrollment_conn(
+                    conn,
+                    stu,
+                    eff_term,
+                    initial_paid=float(stu["paid_amount"] or 0.0) if eff_term == active_term else 0.0,
+                )
+                old_paid = float(enr["paid_amount"] or 0.0)
+                total_fee = float(enr["net_fee"] if enr["net_fee"] is not None else (enr["total_fee"] or stu["total_fee"] or 0.0))
             else:
                 if not custom_payer:
                     raise ValueError(f"ไม่พบรหัสนักศึกษา '{student_code}' (หากเป็นผู้ชำระทั่วไป กรุณากรอกช่อง 'ได้รับเงินจาก')")
@@ -1052,83 +2028,66 @@ class DatabaseManager:
                 old_paid = 0.0
                 total_fee = net_total
 
-            cur = conn.execute(
-                """
-                INSERT INTO receipts
-                (receipt_no, book_no, receipt_date, term_code, student_id, student_code,
-                 snapshot_student_name, snapshot_education_level, snapshot_class_group, snapshot_department, snapshot_major,
-                 subtotal_amount, discount_amount, net_total_amount, amount_text_th,
-                 payment_method, payment_ref, evidence_path, cashier_username, cashier_name, cashier_position, status, remark)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ISSUED', ?)
-                """,
-                (
-                    receipt_no,
-                    book_no,
-                    now_str,
-                    term_code,
-                    s_id,
-                    s_code,
-                    s_name,
-                    s_lvl,
-                    s_cls,
-                    s_dept,
-                    s_maj,
-                    subtotal,
-                    total_discount,
-                    net_total,
-                    baht_str,
-                    payment_method,
-                    pref_clean,
-                    evidence_path or "",
-                    actor,
-                    cashier_name,
-                    cashier_position,
-                    rem_clean,
-                ),
-            )
-            receipt_id = cur.lastrowid
-
-            conn.executemany(
-                """
-                INSERT INTO receipt_items
-                (receipt_id, line_no, fee_code, curriculum_name, item_name, quantity, unit_price, discount, line_total)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                [
-                    (
-                        receipt_id,
-                        it["line_no"],
-                        it["fee_code"],
-                        it["curriculum_name"],
-                        it["item_name"],
-                        it["quantity"],
-                        it["unit_price"],
-                        it["discount"],
-                        it["line_total"],
+            try:
+                receipt_id = self._insert_receipt_record_conn(
+                    conn,
+                    receipt_no=receipt_no,
+                    book_no=book_no,
+                    receipt_date=now_str,
+                    term_code=eff_term,
+                    student_id=s_id,
+                    student_code=s_code,
+                    student_name=s_name,
+                    education_level=s_lvl,
+                    class_group=s_cls,
+                    department=s_dept,
+                    major=s_maj,
+                    subtotal=subtotal,
+                    discount=total_discount,
+                    net_total=net_total,
+                    baht_text=baht_str,
+                    payment_method=payment_method,
+                    payment_ref=pref_clean,
+                    evidence_path=evidence_path or "",
+                    actor=actor,
+                    cashier_name=cashier_name,
+                    cashier_position=cashier_position,
+                    remark=rem_clean,
+                    normalized_items=normalized_items,
+                )
+            except sqlite3.IntegrityError as exc:
+                if "receipt_no" in str(exc) or "UNIQUE" in str(exc).upper():
+                    sug_next, sug_reset = self._suggest_receipt_numbers(
+                        conn, receipt_no, count_needed=1, receipt_prefix=receipt_prefix, start_no=start_no
                     )
-                    for it in normalized_items
-                ],
-            )
+                    raise ReceiptNumberError(
+                        f"เลขที่ใบเสร็จ {receipt_no} มีอยู่ในระบบแล้ว (ซ้ำ)",
+                        reason="DUPLICATE",
+                        receipt_no=receipt_no,
+                        suggested_next_no=sug_next,
+                        suggested_reset_no=sug_reset,
+                        end_no=end_no,
+                        count_needed=1,
+                    ) from exc
+                raise
 
             new_paid = old_paid
-            new_status = "PAID"
-            new_balance = 0.0
+            new_status = _compute_payment_status(old_paid, total_fee) if stu else "PAID"
+            new_balance = max(0.0, round(total_fee - old_paid, 2)) if stu else 0.0
 
             if stu and update_tuition_balance:
-                new_paid = round(old_paid + net_total, 2)
-                if new_paid >= total_fee:
-                    new_status = "PAID"
-                elif new_paid > 0:
-                    new_status = "PARTIAL"
-                else:
-                    new_status = "UNPAID"
-                new_balance = max(0.0, round(total_fee - new_paid, 2))
-                conn.execute(
-                    "UPDATE students SET paid_amount = ?, status = ? WHERE id = ?",
-                    (new_paid, new_status, s_id),
+                new_paid, new_balance, new_status = self._apply_student_payment_conn(
+                    conn,
+                    student_id=s_id,
+                    term_code=eff_term,
+                    active_term=active_term,
+                    old_paid=old_paid,
+                    added_amount=net_total,
+                    total_fee=total_fee,
                 )
 
             conn.commit()
+            term_code = eff_term
 
         self.data_version += 1
         self.log_audit(
@@ -1185,7 +2144,7 @@ class DatabaseManager:
         actor: str,
         cashier_name: str,
         role: str = "ADMIN",
-        term_code: str = "1/2569",
+        term_code: Optional[str] = None,
         book_no: str = "7006",
         receipt_prefix: str = "",
         cashier_position: str = "ครู",
@@ -1194,6 +2153,8 @@ class DatabaseManager:
         receipt_date_override: str = "",
     ) -> List[Dict[str, Any]]:
         """Issues identical receipt items for a whole classroom/group of students inside a single atomic transaction."""
+        if not SecurityManager.has_permission(role, "students.pay"):
+            raise PermissionError("สิทธิ์ผู้ใช้งานของคุณไม่สามารถออกใบเสร็จรับเงินยกห้องได้")
         if not students_list:
             raise ValueError("ไม่มีรายชื่อนักเรียน/นักศึกษาในกลุ่มที่เลือก")
         normalized_items, subtotal, total_discount, net_total = self._normalize_line_items(line_items)
@@ -1209,15 +2170,43 @@ class DatabaseManager:
         _, e_num_str = split_receipt_prefix_and_number(end_no)
         end_int = int(e_num_str) if (e_num_str and e_num_str.isdigit() and int(e_num_str) > 0) else 0
 
+        if not first_no_str:
+            sug_next, sug_reset = self._suggest_receipt_numbers(
+                None, start_no, count_needed=len(students_list), receipt_prefix=receipt_prefix, start_no=start_no
+            )
+            raise ReceiptNumberError(
+                "กรุณาระบุเลขที่ใบเสร็จเริ่มต้น",
+                reason="EMPTY",
+                receipt_no="",
+                suggested_next_no=sug_next,
+                suggested_reset_no=sug_reset,
+                end_no=end_no,
+                count_needed=len(students_list),
+            )
+
         if end_int > 0 and (start_int + len(students_list) - 1) > end_int:
-            raise ValueError(
-                f"เลขที่ใบเสร็จจะเกินช่วงสิ้นสุด ({end_no}) ที่ตั้งค่าไว้ กรุณาขยายช่วงเลขใบเสร็จในหน้าตั้งค่า"
+            cnt = len(students_list)
+            sug_next, sug_reset = self._suggest_receipt_numbers(
+                None, first_no_str, count_needed=cnt, receipt_prefix=receipt_prefix, start_no=start_no
+            )
+            raise ReceiptNumberError(
+                f"เลขที่ใบเสร็จจะเกินช่วงสิ้นสุด ({end_no}) ที่ตั้งค่าไว้ กรุณาขยายช่วงเลขใบเสร็จในหน้าตั้งค่า",
+                reason="OUT_OF_RANGE",
+                receipt_no=first_no_str,
+                suggested_next_no=sug_next,
+                suggested_reset_no=sug_reset,
+                end_no=end_no,
+                count_needed=cnt,
             )
 
         issued_receipts: List[Dict[str, Any]] = []
         with self._connect() as conn:
             conn.execute("BEGIN TRANSACTION;")
             try:
+                active_term = self._get_active_term_code_conn(conn)
+                eff_term = (term_code or "").strip() or active_term
+                self._ensure_term_exists_conn(conn, eff_term, is_current=1 if eff_term == active_term else 0)
+
                 for idx, stu_in in enumerate(students_list):
                     curr_num = start_int + idx
                     receipt_no = f"{b_prefix}{curr_num:0{pad_len}d}"
@@ -1232,8 +2221,14 @@ class DatabaseManager:
                         s_cls = str(stu_in.get("class_group", "")).strip() or stu["class_group"]
                         s_dept = str(stu_in.get("faculty", "")).strip() or stu["faculty"]
                         s_maj = str(stu_in.get("major", "")).strip() or stu["major"]
-                        old_paid = float(stu["paid_amount"])
-                        total_fee = float(stu["total_fee"])
+                        enr = self._ensure_enrollment_conn(
+                            conn,
+                            stu,
+                            eff_term,
+                            initial_paid=float(stu["paid_amount"] or 0.0) if eff_term == active_term else 0.0,
+                        )
+                        old_paid = float(enr["paid_amount"] or 0.0)
+                        total_fee = float(enr["net_fee"] if enr["net_fee"] is not None else (enr["total_fee"] or stu["total_fee"] or 0.0))
                     else:
                         s_id = None
                         s_code = s_code_in or "EXTERNAL"
@@ -1274,77 +2269,45 @@ class DatabaseManager:
 
                     s_baht_str = thai_baht_text(s_net)
 
-                    cur = conn.execute(
-                        """
-                        INSERT INTO receipts
-                        (receipt_no, book_no, receipt_date, term_code, student_id, student_code,
-                         snapshot_student_name, snapshot_education_level, snapshot_class_group, snapshot_department, snapshot_major,
-                         subtotal_amount, discount_amount, net_total_amount, amount_text_th,
-                         payment_method, payment_ref, evidence_path, cashier_username, cashier_name, cashier_position, status, remark)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, ?, ?, 'ISSUED', ?)
-                        """,
-                        (
-                            receipt_no,
-                            book_no,
-                            now_str,
-                            term_code,
-                            s_id,
-                            s_code,
-                            s_name,
-                            s_lvl,
-                            s_cls,
-                            s_dept,
-                            s_maj,
-                            s_subtotal,
-                            s_discount,
-                            s_net,
-                            s_baht_str,
-                            payment_method,
-                            actor,
-                            cashier_name,
-                            cashier_position,
-                            stu_in.get("remark", ""),
-                        ),
-                    )
-                    receipt_id = cur.lastrowid
-
-                    conn.executemany(
-                        """
-                        INSERT INTO receipt_items
-                        (receipt_id, line_no, fee_code, curriculum_name, item_name, quantity, unit_price, discount, line_total)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        [
-                            (
-                                receipt_id,
-                                it["line_no"],
-                                it["fee_code"],
-                                it["curriculum_name"],
-                                it["item_name"],
-                                it["quantity"],
-                                it["unit_price"],
-                                it["discount"],
-                                it["line_total"],
-                            )
-                            for it in stu_norm_items
-                        ],
+                    receipt_id = self._insert_receipt_record_conn(
+                        conn,
+                        receipt_no=receipt_no,
+                        book_no=book_no,
+                        receipt_date=now_str,
+                        term_code=eff_term,
+                        student_id=s_id,
+                        student_code=s_code,
+                        student_name=s_name,
+                        education_level=s_lvl,
+                        class_group=s_cls,
+                        department=s_dept,
+                        major=s_maj,
+                        subtotal=s_subtotal,
+                        discount=s_discount,
+                        net_total=s_net,
+                        baht_text=s_baht_str,
+                        payment_method=payment_method,
+                        payment_ref="",
+                        evidence_path="",
+                        actor=actor,
+                        cashier_name=cashier_name,
+                        cashier_position=cashier_position,
+                        remark=stu_in.get("remark", ""),
+                        normalized_items=stu_norm_items,
                     )
 
                     new_paid = old_paid
                     new_status = "PAID"
                     new_balance = 0.0
                     if stu:
-                        new_paid = round(old_paid + s_net, 2)
-                        if new_paid >= total_fee:
-                            new_status = "PAID"
-                        elif new_paid > 0:
-                            new_status = "PARTIAL"
-                        else:
-                            new_status = "UNPAID"
-                        new_balance = max(0.0, round(total_fee - new_paid, 2))
-                        conn.execute(
-                            "UPDATE students SET paid_amount = ?, status = ? WHERE id = ?",
-                            (new_paid, new_status, s_id),
+                        new_paid, new_balance, new_status = self._apply_student_payment_conn(
+                            conn,
+                            student_id=s_id,
+                            term_code=eff_term,
+                            active_term=active_term,
+                            old_paid=old_paid,
+                            added_amount=s_net,
+                            total_fee=total_fee,
                         )
 
                     issued_receipts.append(
@@ -1355,7 +2318,7 @@ class DatabaseManager:
                             "book_no": book_no,
                             "receipt_date": now_str,
                             "tx_date": now_str,
-                            "term_code": term_code,
+                            "term_code": eff_term,
                             "student_code": s_code,
                             "full_name": s_name,
                             "snapshot_student_name": s_name,
@@ -1387,6 +2350,26 @@ class DatabaseManager:
                         }
                     )
                 conn.commit()
+            except sqlite3.IntegrityError as exc:
+                conn.rollback()
+                if "receipt_no" in str(exc) or "UNIQUE" in str(exc).upper():
+                    sug_next, sug_reset = self._suggest_receipt_numbers(
+                        conn,
+                        receipt_no,
+                        count_needed=len(students_list),
+                        receipt_prefix=receipt_prefix,
+                        start_no=start_no,
+                    )
+                    raise ReceiptNumberError(
+                        f"เลขที่ใบเสร็จ {receipt_no} มีอยู่ในระบบแล้ว (ซ้ำ)",
+                        reason="DUPLICATE",
+                        receipt_no=receipt_no,
+                        suggested_next_no=sug_next,
+                        suggested_reset_no=sug_reset,
+                        end_no=end_no,
+                        count_needed=len(students_list),
+                    ) from exc
+                raise
             except Exception:
                 conn.rollback()
                 raise
@@ -1482,9 +2465,15 @@ class DatabaseManager:
         date_prefix: str = "",
         date_from: str = "",
         date_to: str = "",
+        term_code: str = "",
     ) -> Tuple[str, List[Any]]:
         where_sql = " WHERE 1=1"
         params: List[Any] = []
+
+        tc_clean = (term_code or "").strip()
+        if tc_clean and tc_clean.upper() != "ALL" and tc_clean not in ("ทั้งหมด", "ทุกภาคเรียน"):
+            where_sql += " AND term_code = ?"
+            params.append(tc_clean)
 
         # Status filter
         if status_filter and status_filter not in ("ALL", "ทั้งหมด"):
@@ -1572,9 +2561,12 @@ class DatabaseManager:
         date_prefix: str = "",
         date_from: str = "",
         date_to: str = "",
+        term_code: str = "",
     ) -> Dict[str, Any]:
         """Fast SQL aggregation for total count, valid ISSUED count, and net total amount across 100k+ receipts."""
-        where_sql, params = self._build_receipts_where(status_filter, search, date_prefix, date_from, date_to)
+        where_sql, params = self._build_receipts_where(
+            status_filter, search, date_prefix, date_from, date_to, term_code=term_code
+        )
         sql = (
             "SELECT COUNT(*) as total_count, "
             "COALESCE(SUM(CASE WHEN status = 'ISSUED' THEN 1 ELSE 0 END), 0) as valid_count, "
@@ -1601,12 +2593,15 @@ class DatabaseManager:
         limit: Optional[int] = None,
         offset: int = 0,
         include_items: bool = True,
+        term_code: str = "",
     ) -> List[Dict[str, Any]]:
         """
         Fetches receipts with zero N+1 queries by batch-loading receipt_items in bulk.
         Supports optional LIMIT/OFFSET pagination for instant UI rendering.
         """
-        where_sql, params = self._build_receipts_where(status_filter, search, date_prefix, date_from, date_to)
+        where_sql, params = self._build_receipts_where(
+            status_filter, search, date_prefix, date_from, date_to, term_code=term_code
+        )
         query = f"SELECT * FROM receipts{where_sql} ORDER BY id DESC"
         if limit is not None and limit > 0:
             query += " LIMIT ? OFFSET ?"
@@ -1705,6 +2700,10 @@ class DatabaseManager:
             return d
 
     def void_receipt(self, receipt_no: str, reason: str, actor: str, role: str) -> bool:
+        if not SecurityManager.has_permission(role, "ledger.void"):
+            raise PermissionError(
+                "สิทธิ์ผู้ใช้งานของคุณไม่สามารถยกเลิกใบเสร็จได้ (เฉพาะผู้ดูแลระบบ/หัวหน้าการเงิน ADMIN เท่านั้น)"
+            )
         clean_no = (receipt_no or "").strip()
         clean_reason = (reason or "").strip()
         if not clean_no:
@@ -1730,15 +2729,40 @@ class DatabaseManager:
             )
 
             if rcp["student_id"]:
+                active_term = self._get_active_term_code_conn(conn)
+                eff_term = (rcp["term_code"] or "").strip() or active_term
                 stu = conn.execute("SELECT * FROM students WHERE id = ?", (rcp["student_id"],)).fetchone()
                 if stu:
-                    rev_paid = max(0.0, round(float(stu["paid_amount"]) - float(rcp["net_total_amount"]), 2))
-                    total_fee = float(stu["total_fee"])
-                    new_st = "PAID" if rev_paid >= total_fee else ("PARTIAL" if rev_paid > 0 else "UNPAID")
-                    conn.execute(
-                        "UPDATE students SET paid_amount = ?, status = ? WHERE id = ?",
-                        (rev_paid, new_st, stu["id"]),
-                    )
+                    enr = conn.execute(
+                        "SELECT * FROM student_enrollments WHERE student_id = ? AND term_code = ?",
+                        (stu["id"], eff_term),
+                    ).fetchone()
+                    if enr:
+                        rev_paid = max(0.0, round(float(enr["paid_amount"] or 0.0) - float(rcp["net_total_amount"] or 0.0), 2))
+                        total_fee = float(enr["net_fee"] if enr["net_fee"] is not None else (enr["total_fee"] or stu["total_fee"] or 0.0))
+                        new_st = _compute_payment_status(rev_paid, total_fee)
+                        new_bal = max(0.0, round(total_fee - rev_paid, 2))
+                        conn.execute(
+                            """
+                            UPDATE student_enrollments
+                            SET paid_amount = ?, balance_amount = ?, payment_status = ?
+                            WHERE student_id = ? AND term_code = ?
+                            """,
+                            (rev_paid, new_bal, new_st, stu["id"], eff_term),
+                        )
+                        if eff_term == active_term:
+                            conn.execute(
+                                "UPDATE students SET paid_amount = ?, status = ? WHERE id = ?",
+                                (rev_paid, new_st, stu["id"]),
+                            )
+                    elif eff_term == active_term:
+                        rev_paid = max(0.0, round(float(stu["paid_amount"] or 0.0) - float(rcp["net_total_amount"] or 0.0), 2))
+                        total_fee = float(stu["total_fee"] or 0.0)
+                        new_st = _compute_payment_status(rev_paid, total_fee)
+                        conn.execute(
+                            "UPDATE students SET paid_amount = ?, status = ? WHERE id = ?",
+                            (rev_paid, new_st, stu["id"]),
+                        )
             conn.commit()
 
         self.data_version += 1
@@ -1752,7 +2776,7 @@ class DatabaseManager:
     def get_dashboard_filter_metadata(self) -> Dict[str, List[str]]:
         """Retrieves dynamic dropdown options for dashboard filtering: terms, levels, departments."""
         with self._connect() as conn:
-            terms = self.get_options("TERM") or ["1/2569", "2/2569"]
+            terms = self.get_options("TERM") or [get_default_term(1), get_default_term(2)]
 
             # Distinct levels from students and receipts
             db_levels = [
@@ -1836,32 +2860,52 @@ class DatabaseManager:
 
         sql += " ORDER BY id DESC"
 
-        # 2. Student Aggregations Filtered by Level and Department
-        stu_sql = """
-            SELECT 
-                COUNT(*) as total_cnt,
-                COALESCE(SUM(total_fee), 0.0) as tf,
-                COALESCE(SUM(paid_amount), 0.0) as pa,
-                COALESCE(SUM(CASE WHEN status = 'PAID' THEN 1 ELSE 0 END), 0) as paid_cnt,
-                COALESCE(SUM(CASE WHEN status = 'PARTIAL' THEN 1 ELSE 0 END), 0) as partial_cnt,
-                COALESCE(SUM(CASE WHEN status = 'UNPAID' THEN 1 ELSE 0 END), 0) as unpaid_cnt
-            FROM students
-            WHERE 1=1
-        """
-        stu_params: List[Any] = []
-
-        if level_filter and level_filter not in ("ALL", "ทั้งหมด", "ทุกระดับชั้น", ""):
-            lvl_clean = level_filter.strip()
-            stu_sql += " AND (education_level = ? OR education_level LIKE ? OR class_group LIKE ?)"
-            stu_params.extend([lvl_clean, f"%{lvl_clean}%", f"%{lvl_clean}%"])
-
-        if department_filter and department_filter not in ("ALL", "ทั้งหมด", "ทุกแผนกวิชา", ""):
-            dept_clean = department_filter.strip()
-            stu_sql += " AND (major = ? OR faculty = ? OR major LIKE ? OR faculty LIKE ? OR class_group LIKE ?)"
-            stu_params.extend([dept_clean, dept_clean, f"%{dept_clean}%", f"%{dept_clean}%", f"%{dept_clean}%"])
-
+        # 2. Student Aggregations Filtered by Term (via student_enrollments), Level, and Department
         with self._connect() as conn:
             all_term_receipts = [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+            active_term = self._get_active_term_code_conn(conn)
+            has_specific_term = bool(term_filter and term_filter not in ("ALL", "ทั้งหมด", ""))
+            eff_term = term_filter.strip() if has_specific_term else active_term
+            is_active_term = (eff_term == active_term)
+
+            paid_expr = "COALESCE(se.paid_amount, s.paid_amount)" if is_active_term else "COALESCE(se.paid_amount, 0.0)"
+            status_expr = (
+                "COALESCE(se.payment_status, s.status)"
+                if is_active_term
+                else "COALESCE(se.payment_status, CASE WHEN COALESCE(se.total_fee, s.total_fee) <= 0 THEN 'PAID' ELSE 'UNPAID' END)"
+            )
+            academic_cond = (
+                "(COALESCE(s.academic_status, 'ACTIVE') = 'ACTIVE' OR se.id IS NOT NULL)"
+                if (has_specific_term and not is_active_term)
+                else "COALESCE(s.academic_status, 'ACTIVE') = 'ACTIVE'"
+            )
+
+            stu_sql = f"""
+                SELECT
+                    COUNT(*) as total_cnt,
+                    COALESCE(SUM(COALESCE(se.total_fee, s.total_fee)), 0.0) as tf,
+                    COALESCE(SUM({paid_expr}), 0.0) as pa,
+                    COALESCE(SUM(CASE WHEN {status_expr} = 'PAID' THEN 1 ELSE 0 END), 0) as paid_cnt,
+                    COALESCE(SUM(CASE WHEN {status_expr} = 'PARTIAL' THEN 1 ELSE 0 END), 0) as partial_cnt,
+                    COALESCE(SUM(CASE WHEN {status_expr} = 'UNPAID' THEN 1 ELSE 0 END), 0) as unpaid_cnt
+                FROM students s
+                LEFT JOIN student_enrollments se
+                  ON se.student_id = s.id AND se.term_code = ?
+                WHERE {academic_cond}
+            """
+            stu_params: List[Any] = [eff_term]
+
+            if level_filter and level_filter not in ("ALL", "ทั้งหมด", "ทุกระดับชั้น", ""):
+                lvl_clean = level_filter.strip()
+                stu_sql += " AND (s.education_level = ? OR s.education_level LIKE ? OR s.class_group LIKE ?)"
+                stu_params.extend([lvl_clean, f"%{lvl_clean}%", f"%{lvl_clean}%"])
+
+            if department_filter and department_filter not in ("ALL", "ทั้งหมด", "ทุกแผนกวิชา", ""):
+                dept_clean = department_filter.strip()
+                stu_sql += " AND (s.major = ? OR s.faculty = ? OR s.major LIKE ? OR s.faculty LIKE ? OR s.class_group LIKE ?)"
+                stu_params.extend([dept_clean, dept_clean, f"%{dept_clean}%", f"%{dept_clean}%", f"%{dept_clean}%"])
+
             stu_row = conn.execute(stu_sql, stu_params).fetchone()
 
         # 3. Filter Receipts by Period & Calculate Today, Monthly, and All-Time Totals
@@ -2087,27 +3131,66 @@ class DatabaseManager:
             "recent_receipts": recent_receipts,
         }
 
-    def get_dashboard_summary(self) -> Dict[str, Any]:
+    def get_dashboard_summary(self, term_code: Optional[str] = None) -> Dict[str, Any]:
+        clean_term = (term_code or "").strip()
+        has_term_filter = bool(clean_term and clean_term.upper() != "ALL" and clean_term != "ทั้งหมด")
         with self._connect() as conn:
-            inc_row = conn.execute(
-                "SELECT COUNT(*) as cnt, COALESCE(SUM(net_total_amount), 0.0) as total FROM receipts WHERE status = 'ISSUED'"
-            ).fetchone()
-            void_cnt = conn.execute(
-                "SELECT COUNT(*) as cnt FROM receipts WHERE status = 'VOIDED'"
-            ).fetchone()["cnt"]
+            active_term = self._get_active_term_code_conn(conn)
+            eff_term = clean_term if has_term_filter else active_term
+            is_active_term = (eff_term == active_term)
+
+            if has_term_filter:
+                inc_row = conn.execute(
+                    "SELECT COUNT(*) as cnt, COALESCE(SUM(net_total_amount), 0.0) as total FROM receipts WHERE status = 'ISSUED' AND term_code = ?",
+                    (eff_term,),
+                ).fetchone()
+                void_cnt = conn.execute(
+                    "SELECT COUNT(*) as cnt FROM receipts WHERE status = 'VOIDED' AND term_code = ?",
+                    (eff_term,),
+                ).fetchone()["cnt"]
+            else:
+                inc_row = conn.execute(
+                    "SELECT COUNT(*) as cnt, COALESCE(SUM(net_total_amount), 0.0) as total FROM receipts WHERE status = 'ISSUED'"
+                ).fetchone()
+                void_cnt = conn.execute(
+                    "SELECT COUNT(*) as cnt FROM receipts WHERE status = 'VOIDED'"
+                ).fetchone()["cnt"]
+
+            paid_expr = "COALESCE(se.paid_amount, s.paid_amount)" if is_active_term else "COALESCE(se.paid_amount, 0.0)"
+            status_expr = (
+                "COALESCE(se.payment_status, s.status)"
+                if is_active_term
+                else "COALESCE(se.payment_status, CASE WHEN COALESCE(se.total_fee, s.total_fee) <= 0 THEN 'PAID' ELSE 'UNPAID' END)"
+            )
+            academic_cond = (
+                "(COALESCE(s.academic_status, 'ACTIVE') = 'ACTIVE' OR se.id IS NOT NULL)"
+                if (has_term_filter and not is_active_term)
+                else "COALESCE(s.academic_status, 'ACTIVE') = 'ACTIVE'"
+            )
+
             stu_row = conn.execute(
-                "SELECT COUNT(*) as cnt, COALESCE(SUM(total_fee), 0.0) as tf, COALESCE(SUM(paid_amount), 0.0) as pa FROM students"
+                f"""
+                SELECT
+                    COUNT(*) as cnt,
+                    COALESCE(SUM(COALESCE(se.total_fee, s.total_fee)), 0.0) as tf,
+                    COALESCE(SUM({paid_expr}), 0.0) as pa,
+                    COALESCE(SUM(CASE WHEN {status_expr} != 'PAID' THEN 1 ELSE 0 END), 0) as unpaid_cnt
+                FROM students s
+                LEFT JOIN student_enrollments se
+                  ON se.student_id = s.id AND se.term_code = ?
+                WHERE {academic_cond}
+                """,
+                (eff_term,),
             ).fetchone()
-            unpaid_cnt = conn.execute(
-                "SELECT COUNT(*) as cnt FROM students WHERE status != 'PAID'"
-            ).fetchone()["cnt"]
 
         total_income = float(inc_row["total"])
         total_fee = float(stu_row["tf"])
         paid_fee = float(stu_row["pa"])
+        unpaid_cnt = int(stu_row["unpaid_cnt"] or 0)
         outstanding_ar = max(0.0, round(total_fee - paid_fee, 2))
 
         return {
+            "term_code": eff_term,
             "total_income": total_income,
             "total_expense": 0.0,
             "net_balance": total_income,
@@ -2172,7 +3255,7 @@ class DatabaseManager:
     # Student CRUD (Create, Read, Update, Delete, + Bulk Excel/CSV Import)
     # ------------------------------------------------------------------
     def get_distinct_student_years(self) -> List[str]:
-        """Returns available admission / cohort years, e.g. ['ปี 2569 (รุ่น 69)', 'ปี 2568 (รุ่น 68)', ...]"""
+        """Returns available admission / cohort years dynamically based on current Buddhist year."""
         found = set()
         with self._connect() as conn:
             rows = conn.execute(
@@ -2182,10 +3265,12 @@ class DatabaseManager:
                 pfx = str(r["yr"]).strip()
                 if pfx.isdigit() and len(pfx) == 2:
                     found.add(pfx)
-        for d in ["69", "68", "67", "66"]:
-            found.add(d)
+        curr_be = int(get_current_buddhist_year())
+        century = curr_be // 100
+        for offset in range(4):
+            found.add(f"{(curr_be - offset) % 100:02d}")
         sorted_pfx = sorted(list(found), reverse=True)
-        return [f"ปี 25{p} (รุ่น {p})" for p in sorted_pfx]
+        return [f"ปี {century}{p} (รุ่น {p})" for p in sorted_pfx]
 
     def _build_students_where(
         self,
@@ -2197,25 +3282,43 @@ class DatabaseManager:
         year_level_filter: str = "ALL",
         admission_year_filter: str = "ALL",
         year_filter: str = "ALL",
+        include_graduated: bool = False,
+        academic_status_filter: Optional[str] = None,
+        status_expr: str = "s.status",
+        is_historical_term: bool = False,
     ) -> Tuple[str, List[Any]]:
         where_sql = " WHERE 1=1"
         params: List[Any] = []
+
+        acad_f = (academic_status_filter or "").strip().upper()
+        if acad_f in ("GRADUATED", "จบการศึกษา"):
+            where_sql += " AND COALESCE(s.academic_status, 'ACTIVE') = 'GRADUATED'"
+        elif acad_f in ("INACTIVE",):
+            where_sql += " AND COALESCE(s.academic_status, 'ACTIVE') = 'INACTIVE'"
+        elif acad_f in ("ALL", "ทั้งหมด") or include_graduated:
+            pass
+        else:
+            if is_historical_term:
+                where_sql += " AND (COALESCE(s.academic_status, 'ACTIVE') = 'ACTIVE' OR se.id IS NOT NULL)"
+            else:
+                where_sql += " AND COALESCE(s.academic_status, 'ACTIVE') = 'ACTIVE'"
+
         search_clean = (search or "").strip()
         if search_clean:
             q = f"%{search_clean}%"
-            where_sql += " AND (student_code LIKE ? OR full_name LIKE ? OR faculty LIKE ? OR major LIKE ? OR class_group LIKE ?)"
+            where_sql += " AND (s.student_code LIKE ? OR s.full_name LIKE ? OR s.faculty LIKE ? OR s.major LIKE ? OR s.class_group LIKE ?)"
             params.extend([q, q, q, q, q])
         if status_filter and status_filter not in ("ALL", "ทั้งหมด"):
-            where_sql += " AND status = ?"
+            where_sql += f" AND {status_expr} = ?"
             params.append(status_filter)
         if level_filter and level_filter not in ("ALL", "ทุกระดับชั้น", "ทุกชั้นปี"):
-            where_sql += " AND (class_group LIKE ? OR education_level LIKE ?)"
+            where_sql += " AND (s.class_group LIKE ? OR s.education_level LIKE ?)"
             params.extend([f"%{level_filter}%", f"%{level_filter}%"])
         if dept_filter and dept_filter not in ("ALL", "ทุกคณะ", "ทุกแผนกวิชา"):
-            where_sql += " AND (faculty = ? OR major = ?)"
+            where_sql += " AND (s.faculty = ? OR s.major = ?)"
             params.extend([dept_filter, dept_filter])
         if major_filter and major_filter not in ("ALL", "ทุกสาขาวิชา", "ทุกแผนกวิชา"):
-            where_sql += " AND major = ?"
+            where_sql += " AND s.major = ?"
             params.append(major_filter)
 
         # Filter by year level (ชั้นปี เช่น ปี 1, ปี 2, ปี 3, ปี 4)
@@ -2227,10 +3330,10 @@ class DatabaseManager:
             m = re.search(r"(\d+)", str(eff_yr_lvl))
             if m:
                 target_yr = int(m.group(1))
-                where_sql += " AND (year_level = ? OR (COALESCE(year_level, 0) = 0 AND (class_group LIKE ? OR education_level LIKE ?)))"
+                where_sql += " AND (s.year_level = ? OR (COALESCE(s.year_level, 0) = 0 AND (s.class_group LIKE ? OR s.education_level LIKE ?)))"
                 params.extend([target_yr, f"%{target_yr}/%", f"%.{target_yr}%"])
             else:
-                where_sql += " AND (class_group LIKE ? OR education_level LIKE ?)"
+                where_sql += " AND (s.class_group LIKE ? OR s.education_level LIKE ?)"
                 params.extend([f"%{eff_yr_lvl}%", f"%{eff_yr_lvl}%"])
 
         # Filter by admission / cohort year (ปีที่เข้าศึกษา / รุ่น เช่น ปี 2569 (รุ่น 69) -> รหัสขึ้นต้น 69)
@@ -2247,10 +3350,47 @@ class DatabaseManager:
             if not cohort and digits:
                 cohort = digits[0]
             if cohort:
-                where_sql += " AND student_code LIKE ?"
+                where_sql += " AND s.student_code LIKE ?"
                 params.append(f"{cohort}%")
 
         return where_sql, params
+
+    @staticmethod
+    def _format_student_row(row: sqlite3.Row, eff_term: str) -> Dict[str, Any]:
+        d = dict(row)
+        if "_eff_total_fee" in d:
+            d["total_fee"] = d.pop("_eff_total_fee")
+        if "_eff_paid_amount" in d:
+            d["paid_amount"] = d.pop("_eff_paid_amount")
+        if "_eff_status" in d:
+            d["status"] = d.pop("_eff_status")
+        d.setdefault("education_level", "ปวช.1")
+        d.setdefault("class_group", "ปวช.1/1")
+        d.setdefault("registered_credits", 20)
+        d.setdefault("academic_status", "ACTIVE")
+        d.setdefault("graduated_year", "")
+        d["term_code"] = eff_term
+        d["total_fee"] = round(float(d.get("total_fee") or 0.0), 2)
+        d["paid_amount"] = round(float(d.get("paid_amount") or 0.0), 2)
+        d["balance"] = max(0.0, round(d["total_fee"] - d["paid_amount"], 2))
+        return d
+
+    def _resolve_student_term_expressions_conn(
+        self, conn: sqlite3.Connection, term_code: Optional[str]
+    ) -> Tuple[str, bool, bool, str, str]:
+        """Resolves (eff_term, has_explicit_term, is_active_term, paid_expr, status_expr) for student queries."""
+        active_term = self._get_active_term_code_conn(conn)
+        tc_in = (term_code or "").strip()
+        has_explicit_term = bool(tc_in and tc_in.upper() != "ALL" and tc_in != "ทั้งหมด")
+        eff_term = tc_in if has_explicit_term else active_term
+        is_active_term = eff_term == active_term
+        paid_expr = "COALESCE(se.paid_amount, s.paid_amount)" if is_active_term else "COALESCE(se.paid_amount, 0.0)"
+        status_expr = (
+            "COALESCE(se.payment_status, s.status)"
+            if is_active_term
+            else "COALESCE(se.payment_status, CASE WHEN COALESCE(se.total_fee, s.total_fee) <= 0 THEN 'PAID' ELSE 'UNPAID' END)"
+        )
+        return eff_term, has_explicit_term, is_active_term, paid_expr, status_expr
 
     def count_students(
         self,
@@ -2262,56 +3402,94 @@ class DatabaseManager:
         year_level_filter: str = "ALL",
         admission_year_filter: str = "ALL",
         year_filter: str = "ALL",
+        term_code: Optional[str] = None,
+        include_graduated: bool = False,
+        academic_status_filter: Optional[str] = None,
     ) -> int:
-        where_sql, params = self._build_students_where(
-            search=search,
-            status_filter=status_filter,
-            level_filter=level_filter,
-            dept_filter=dept_filter,
-            major_filter=major_filter,
-            year_level_filter=year_level_filter,
-            admission_year_filter=admission_year_filter,
-            year_filter=year_filter,
-        )
         with self._connect() as conn:
-            row = conn.execute(f"SELECT COUNT(*) as c FROM students{where_sql}", params).fetchone()
+            eff_term, has_explicit_term, is_active_term, _paid_expr, status_expr = (
+                self._resolve_student_term_expressions_conn(conn, term_code)
+            )
+            where_sql, params = self._build_students_where(
+                search=search,
+                status_filter=status_filter,
+                level_filter=level_filter,
+                dept_filter=dept_filter,
+                major_filter=major_filter,
+                year_level_filter=year_level_filter,
+                admission_year_filter=admission_year_filter,
+                year_filter=year_filter,
+                include_graduated=include_graduated,
+                academic_status_filter=academic_status_filter,
+                status_expr=status_expr,
+                is_historical_term=(has_explicit_term and not is_active_term),
+            )
+            row = conn.execute(
+                f"""
+                SELECT COUNT(*) as c
+                FROM students s
+                LEFT JOIN student_enrollments se
+                  ON se.student_id = s.id AND se.term_code = ?
+                {where_sql}
+                """,
+                [eff_term, *params],
+            ).fetchone()
             return int(row["c"] or 0)
 
-    def get_student_by_code(self, student_code: str) -> Optional[Dict[str, Any]]:
+    def get_student_by_code(self, student_code: str, term_code: Optional[str] = None) -> Optional[Dict[str, Any]]:
         clean = (student_code or "").strip()
         if not clean:
             return None
         with self._connect() as conn:
-            r = conn.execute("SELECT * FROM students WHERE student_code = ? LIMIT 1", (clean,)).fetchone()
+            eff_term, _has_explicit, _is_active, paid_expr, status_expr = (
+                self._resolve_student_term_expressions_conn(conn, term_code)
+            )
+            r = conn.execute(
+                f"""
+                SELECT s.*,
+                       COALESCE(se.total_fee, s.total_fee) AS _eff_total_fee,
+                       {paid_expr} AS _eff_paid_amount,
+                       {status_expr} AS _eff_status
+                FROM students s
+                LEFT JOIN student_enrollments se
+                  ON se.student_id = s.id AND se.term_code = ?
+                WHERE s.student_code = ?
+                LIMIT 1
+                """,
+                (eff_term, clean),
+            ).fetchone()
             if not r:
                 return None
-            d = dict(r)
-            d.setdefault("education_level", "ปวช.1")
-            d.setdefault("class_group", "ปวช.1/1")
-            d.setdefault("registered_credits", 20)
-            d["balance"] = max(0.0, round(float(d["total_fee"]) - float(d["paid_amount"]), 2))
-            return d
+            return self._format_student_row(r, eff_term)
 
-    def get_students_by_codes(self, student_codes: List[str]) -> List[Dict[str, Any]]:
+    def get_students_by_codes(self, student_codes: List[str], term_code: Optional[str] = None) -> List[Dict[str, Any]]:
         clean_codes = [str(c).strip() for c in student_codes if str(c).strip()]
         if not clean_codes:
             return []
         result = []
         with self._connect() as conn:
+            eff_term, _has_explicit, _is_active, paid_expr, status_expr = (
+                self._resolve_student_term_expressions_conn(conn, term_code)
+            )
             for i in range(0, len(clean_codes), 900):
                 chunk = clean_codes[i : i + 900]
                 placeholders = ",".join("?" for _ in chunk)
                 rows = conn.execute(
-                    f"SELECT * FROM students WHERE student_code IN ({placeholders}) ORDER BY student_code ASC",
-                    chunk,
+                    f"""
+                    SELECT s.*,
+                           COALESCE(se.total_fee, s.total_fee) AS _eff_total_fee,
+                           {paid_expr} AS _eff_paid_amount,
+                           {status_expr} AS _eff_status
+                    FROM students s
+                    LEFT JOIN student_enrollments se
+                      ON se.student_id = s.id AND se.term_code = ?
+                    WHERE s.student_code IN ({placeholders})
+                    ORDER BY s.student_code ASC
+                    """,
+                    [eff_term, *chunk],
                 ).fetchall()
                 for r in rows:
-                    d = dict(r)
-                    d.setdefault("education_level", "ปวช.1")
-                    d.setdefault("class_group", "ปวช.1/1")
-                    d.setdefault("registered_credits", 20)
-                    d["balance"] = max(0.0, round(float(d["total_fee"]) - float(d["paid_amount"]), 2))
-                    result.append(d)
+                    result.append(self._format_student_row(r, eff_term))
         return result
 
     def get_students(
@@ -2326,33 +3504,46 @@ class DatabaseManager:
         year_level_filter: str = "ALL",
         admission_year_filter: str = "ALL",
         year_filter: str = "ALL",
+        term_code: Optional[str] = None,
+        include_graduated: bool = False,
+        academic_status_filter: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
-        where_sql, params = self._build_students_where(
-            search=search,
-            status_filter=status_filter,
-            level_filter=level_filter,
-            dept_filter=dept_filter,
-            major_filter=major_filter,
-            year_level_filter=year_level_filter,
-            admission_year_filter=admission_year_filter,
-            year_filter=year_filter,
-        )
-        query = f"SELECT * FROM students{where_sql} ORDER BY student_code ASC"
-        if limit is not None and limit > 0:
-            query += " LIMIT ? OFFSET ?"
-            params.extend([int(limit), max(0, int(offset))])
-
         with self._connect() as conn:
-            rows = conn.execute(query, params).fetchall()
-            result = []
-            for r in rows:
-                d = dict(r)
-                d.setdefault("education_level", "ปวช.1")
-                d.setdefault("class_group", "ปวช.1/1")
-                d.setdefault("registered_credits", 20)
-                d["balance"] = max(0.0, round(float(d["total_fee"]) - float(d["paid_amount"]), 2))
-                result.append(d)
-            return result
+            eff_term, has_explicit_term, is_active_term, paid_expr, status_expr = (
+                self._resolve_student_term_expressions_conn(conn, term_code)
+            )
+            where_sql, params = self._build_students_where(
+                search=search,
+                status_filter=status_filter,
+                level_filter=level_filter,
+                dept_filter=dept_filter,
+                major_filter=major_filter,
+                year_level_filter=year_level_filter,
+                admission_year_filter=admission_year_filter,
+                year_filter=year_filter,
+                include_graduated=include_graduated,
+                academic_status_filter=academic_status_filter,
+                status_expr=status_expr,
+                is_historical_term=(has_explicit_term and not is_active_term),
+            )
+            query = f"""
+                SELECT s.*,
+                       COALESCE(se.total_fee, s.total_fee) AS _eff_total_fee,
+                       {paid_expr} AS _eff_paid_amount,
+                       {status_expr} AS _eff_status
+                FROM students s
+                LEFT JOIN student_enrollments se
+                  ON se.student_id = s.id AND se.term_code = ?
+                {where_sql}
+                ORDER BY s.student_code ASC
+            """
+            query_params: List[Any] = [eff_term, *params]
+            if limit is not None and limit > 0:
+                query += " LIMIT ? OFFSET ?"
+                query_params.extend([int(limit), max(0, int(offset))])
+
+            rows = conn.execute(query, query_params).fetchall()
+            return [self._format_student_row(r, eff_term) for r in rows]
 
     def add_student(
         self,
@@ -2371,6 +3562,8 @@ class DatabaseManager:
         class_group: str = "ปวช.1/1",
         registered_credits: int = 20,
     ) -> bool:
+        if not SecurityManager.has_permission(role, "students.manage"):
+            raise PermissionError("สิทธิ์ผู้ใช้งานของคุณไม่สามารถเพิ่มข้อมูลนักศึกษาได้")
         code = (student_code or "").strip()
         name = (full_name or "").strip()
         if not code or not name:
@@ -2382,11 +3575,11 @@ class DatabaseManager:
         eff_yr = int(year_level) if year_level != 1 else derived_yr
         eff_edu = derived_edu if (education_level in ("", "ปวช.1") and derived_edu) else (education_level.strip() or derived_edu)
         with self._connect() as conn:
-            conn.execute(
+            cur = conn.execute(
                 """
                 INSERT INTO students
-                (student_code, full_name, citizen_id, education_level, class_group, faculty, major, year_level, scholarship_type, registered_credits, total_fee, paid_amount, status, phone)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, ?, ?)
+                (student_code, full_name, citizen_id, education_level, class_group, faculty, major, year_level, scholarship_type, registered_credits, total_fee, paid_amount, status, phone, academic_status, graduated_year)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, ?, ?, 'ACTIVE', '')
                 """,
                 (
                     code,
@@ -2403,6 +3596,18 @@ class DatabaseManager:
                     status,
                     (phone or "").strip(),
                 ),
+            )
+            new_stu_id = cur.lastrowid
+            active_term = self._get_active_term_code_conn(conn)
+            self._ensure_term_exists_conn(conn, active_term, is_current=1)
+            bal = max(0.0, round(float(total_fee), 2))
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO student_enrollments
+                (student_id, term_code, registered_credits, total_fee, discount_amount, net_fee, paid_amount, balance_amount, payment_status, note)
+                VALUES (?, ?, ?, ?, 0.0, ?, 0.0, ?, ?, '')
+                """,
+                (new_stu_id, active_term, int(registered_credits), float(total_fee), float(total_fee), bal, status),
             )
             conn.execute("INSERT OR IGNORE INTO master_options (category, option_value) VALUES ('FACULTY', ?)", (faculty.strip(),))
             conn.execute("INSERT OR IGNORE INTO master_options (category, option_value) VALUES ('DEPARTMENT', ?)", (major.strip(),))
@@ -2425,7 +3630,10 @@ class DatabaseManager:
         education_level: str = "",
         actor: str = "admin",
         role: str = "ADMIN",
+        citizen_id: Optional[str] = None,
     ) -> bool:
+        if not SecurityManager.has_permission(role, "students.manage"):
+            raise PermissionError("สิทธิ์ผู้ใช้งานของคุณไม่สามารถแก้ไขข้อมูลนักศึกษาได้")
         code = (student_code or "").strip()
         if not code:
             raise ValueError("กรุณาเลือกหรือระบุรหัสประจำตัวนักศึกษาที่ต้องการแก้ไข")
@@ -2433,14 +3641,24 @@ class DatabaseManager:
         eff_yr = int(year_level) if year_level is not None else derived_yr
         eff_edu = education_level.strip() if education_level else derived_edu
         with self._connect() as conn:
-            cur = conn.execute(
-                """
-                UPDATE students
-                SET full_name = ?, faculty = ?, major = ?, class_group = ?, education_level = ?, year_level = ?
-                WHERE student_code = ?
-                """,
-                (full_name.strip(), faculty.strip(), major.strip(), class_group.strip(), eff_edu, eff_yr, code),
-            )
+            if citizen_id is not None:
+                cur = conn.execute(
+                    """
+                    UPDATE students
+                    SET full_name = ?, citizen_id = ?, faculty = ?, major = ?, class_group = ?, education_level = ?, year_level = ?
+                    WHERE student_code = ?
+                    """,
+                    (full_name.strip(), (citizen_id or "").strip(), faculty.strip(), major.strip(), class_group.strip(), eff_edu, eff_yr, code),
+                )
+            else:
+                cur = conn.execute(
+                    """
+                    UPDATE students
+                    SET full_name = ?, faculty = ?, major = ?, class_group = ?, education_level = ?, year_level = ?
+                    WHERE student_code = ?
+                    """,
+                    (full_name.strip(), faculty.strip(), major.strip(), class_group.strip(), eff_edu, eff_yr, code),
+                )
             if cur.rowcount == 0:
                 raise ValueError(f"ไม่พบรหัสนักศึกษา {code}")
             conn.commit()
@@ -2449,6 +3667,8 @@ class DatabaseManager:
         return True
 
     def delete_student(self, student_code: str, actor: str = "admin", role: str = "ADMIN") -> bool:
+        if not SecurityManager.has_permission(role, "students.manage"):
+            raise PermissionError("สิทธิ์ผู้ใช้งานของคุณไม่สามารถลบข้อมูลนักศึกษาได้")
         code = (student_code or "").strip()
         if not code:
             raise ValueError("กรุณาเลือกนักศึกษาที่ต้องการลบ")
@@ -2472,6 +3692,8 @@ class DatabaseManager:
         Imports students from .csv or .xlsx and returns both counts AND the imported student dicts
         so the caller can immediately issue receipts for the whole imported file if desired!
         """
+        if not SecurityManager.has_permission(role, "students.manage"):
+            raise PermissionError("สิทธิ์ผู้ใช้งานของคุณไม่สามารถนำเข้าข้อมูลนักศึกษาได้")
         if not os.path.exists(file_path):
             raise FileNotFoundError(f"ไม่พบไฟล์: {file_path}")
 
@@ -2599,6 +3821,47 @@ class DatabaseManager:
                         "INSERT OR IGNORE INTO master_options (category, option_value) VALUES ('CLASS_LEVEL', ?)",
                         [(c,) for c in seen_classes],
                     )
+                # Ensure active term enrollments exist and match imported students' fees/statuses
+                active_term = self._get_active_term_code_conn(conn)
+                self._ensure_term_exists_conn(conn, active_term, is_current=1)
+                if imported_codes:
+                    for i in range(0, len(imported_codes), 900):
+                        chunk = imported_codes[i : i + 900]
+                        ph = ",".join("?" for _ in chunk)
+                        imp_rows = conn.execute(
+                            f"SELECT id, registered_credits, total_fee, paid_amount, status FROM students WHERE student_code IN ({ph})",
+                            chunk,
+                        ).fetchall()
+                        for ir in imp_rows:
+                            enr = conn.execute(
+                                "SELECT id, paid_amount FROM student_enrollments WHERE student_id = ? AND term_code = ?",
+                                (int(ir["id"]), active_term),
+                            ).fetchone()
+                            fee_val = round(float(ir["total_fee"] or 0.0), 2)
+                            if enr:
+                                paid_val = round(float(enr["paid_amount"] or 0.0), 2)
+                                bal_val = max(0.0, round(fee_val - paid_val, 2))
+                                st_val = _compute_payment_status(paid_val, fee_val)
+                                conn.execute(
+                                    """
+                                    UPDATE student_enrollments
+                                    SET total_fee = ?, net_fee = ?, balance_amount = ?, payment_status = ?
+                                    WHERE id = ?
+                                    """,
+                                    (fee_val, fee_val, bal_val, st_val, int(enr["id"])),
+                                )
+                            else:
+                                paid_val = round(float(ir["paid_amount"] or 0.0), 2)
+                                bal_val = max(0.0, round(fee_val - paid_val, 2))
+                                st_val = _compute_payment_status(paid_val, fee_val)
+                                conn.execute(
+                                    """
+                                    INSERT OR IGNORE INTO student_enrollments
+                                    (student_id, term_code, registered_credits, total_fee, discount_amount, net_fee, paid_amount, balance_amount, payment_status, note)
+                                    VALUES (?, ?, ?, ?, 0.0, ?, ?, ?, ?, '')
+                                    """,
+                                    (int(ir["id"]), active_term, int(ir["registered_credits"] or 20), fee_val, fee_val, paid_val, bal_val, st_val),
+                                )
                 conn.commit()
             except Exception:
                 conn.rollback()
@@ -2621,6 +3884,216 @@ class DatabaseManager:
             "student_codes": imported_codes,
         }
 
+    # ------------------------------------------------------------------
+    # Automatic Student Year Promotion (เลื่อนชั้นปีอัตโนมัติ)
+    # ------------------------------------------------------------------
+    def _plan_student_promotions(
+        self,
+        conn: sqlite3.Connection,
+        academic_year: Optional[str] = None,
+        graduate_top_levels: bool = True,
+        level_filter: str = "ALL",
+        sample_limit: int = 10,
+    ) -> Dict[str, Any]:
+        eff_year = (str(academic_year).strip() if academic_year else "") or get_current_buddhist_year()
+        sql = "SELECT * FROM students WHERE COALESCE(academic_status, 'ACTIVE') = 'ACTIVE'"
+        params: List[Any] = []
+        lvl_f = (level_filter or "").strip()
+        if lvl_f and lvl_f not in ("ALL", "ทั้งหมด", "ทุกระดับชั้น", "ทุกชั้นปี"):
+            sql += " AND (education_level LIKE ? OR class_group LIKE ?)"
+            params.extend([f"%{lvl_f}%", f"%{lvl_f}%"])
+        sql += " ORDER BY education_level ASC, class_group ASC, student_code ASC"
+
+        rows = conn.execute(sql, params).fetchall()
+
+        promoted_count = 0
+        graduated_count = 0
+        skipped_count = 0
+        details: List[Dict[str, Any]] = []
+        group_map: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+        promotion_summary: Dict[str, int] = {}
+        graduation_summary: Dict[str, int] = {}
+
+        for stu in rows:
+            plan = compute_student_promotion(
+                education_level=stu["education_level"],
+                class_group=stu["class_group"],
+                year_level=int(stu["year_level"] or 1),
+                graduate_top_levels=graduate_top_levels,
+            )
+            action = plan["action"]
+            item = {
+                "student_id": int(stu["id"]),
+                "student_code": str(stu["student_code"]),
+                "full_name": str(stu["full_name"]),
+                "from_education_level": plan["from_education_level"],
+                "to_education_level": plan["to_education_level"],
+                "from_class_group": plan["from_class_group"],
+                "to_class_group": plan["to_class_group"],
+                "from_year_level": int(plan["from_year_level"]),
+                "to_year_level": int(plan["to_year_level"]),
+                "action": action,
+            }
+            details.append(item)
+
+            if action == "PROMOTE":
+                promoted_count += 1
+                pkey = f"{plan['from_education_level']} -> {plan['to_education_level']}"
+                promotion_summary[pkey] = promotion_summary.get(pkey, 0) + 1
+            elif action == "GRADUATE":
+                graduated_count += 1
+                gkey = plan["from_education_level"]
+                graduation_summary[gkey] = graduation_summary.get(gkey, 0) + 1
+            else:
+                skipped_count += 1
+
+            g_tuple = (action, plan["from_education_level"], plan["to_education_level"])
+            if g_tuple not in group_map:
+                group_map[g_tuple] = {
+                    "from_level": plan["from_education_level"],
+                    "to_level": plan["to_education_level"],
+                    "action": action,
+                    "count": 0,
+                    "samples": [],
+                }
+            group_map[g_tuple]["count"] += 1
+            if len(group_map[g_tuple]["samples"]) < sample_limit:
+                group_map[g_tuple]["samples"].append(
+                    {
+                        "student_code": item["student_code"],
+                        "full_name": item["full_name"],
+                        "from_education_level": item["from_education_level"],
+                        "to_education_level": item["to_education_level"],
+                        "from_class_group": item["from_class_group"],
+                        "to_class_group": item["to_class_group"],
+                        "from_year_level": item["from_year_level"],
+                        "to_year_level": item["to_year_level"],
+                        "action": action,
+                    }
+                )
+
+        action_order = {"PROMOTE": 0, "GRADUATE": 1, "SKIP": 2}
+        transitions = sorted(
+            group_map.values(),
+            key=lambda g: (action_order.get(g["action"], 9), g["from_level"]),
+        )
+
+        return {
+            "academic_year": eff_year,
+            "total_active": len(rows),
+            "promoted_count": promoted_count,
+            "graduated_count": graduated_count,
+            "skipped_count": skipped_count,
+            "transitions": transitions,
+            "promotion_summary": promotion_summary,
+            "graduation_summary": graduation_summary,
+            "details": details,
+            "executed": False,
+        }
+
+    def preview_promote_students(
+        self,
+        academic_year: Optional[str] = None,
+        graduate_top_levels: bool = True,
+        level_filter: str = "ALL",
+    ) -> Dict[str, Any]:
+        """Dry-run preview of automatic student year promotion without modifying any database rows."""
+        with self._connect() as conn:
+            return self._plan_student_promotions(
+                conn,
+                academic_year=academic_year,
+                graduate_top_levels=graduate_top_levels,
+                level_filter=level_filter,
+            )
+
+    def promote_students(
+        self,
+        actor: str = "admin",
+        role: str = "ADMIN",
+        academic_year: Optional[str] = None,
+        graduate_top_levels: bool = True,
+        level_filter: str = "ALL",
+        dry_run: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Atomically promotes active students to the next academic year level:
+        - ปวช.1 -> ปวช.2, ปวช.2 -> ปวช.3, ปวส.1 -> ปวส.2, ทล.บ.1 -> ทล.บ.2
+        - Marks top-level students (ปวช.3, ปวส.2, ทล.บ.2) as academic_status='GRADUATED'
+          while preserving 100% of their receipts and historical student_enrollments.
+        """
+        if dry_run:
+            return self.preview_promote_students(
+                academic_year=academic_year,
+                graduate_top_levels=graduate_top_levels,
+                level_filter=level_filter,
+            )
+        if not SecurityManager.has_permission(role, "students.manage"):
+            raise PermissionError("สิทธิ์ผู้ใช้งานของคุณไม่สามารถเลื่อนชั้นปีนักศึกษาได้")
+
+        with self._connect() as conn:
+            conn.execute("BEGIN TRANSACTION;")
+            try:
+                plan = self._plan_student_promotions(
+                    conn,
+                    academic_year=academic_year,
+                    graduate_top_levels=graduate_top_levels,
+                    level_filter=level_filter,
+                )
+                eff_year = plan["academic_year"]
+                new_classes = set()
+
+                for item in plan["details"]:
+                    if item["action"] == "PROMOTE":
+                        conn.execute(
+                            """
+                            UPDATE students
+                            SET education_level = ?, class_group = ?, year_level = ?
+                            WHERE id = ?
+                            """,
+                            (
+                                item["to_education_level"],
+                                item["to_class_group"],
+                                int(item["to_year_level"]),
+                                int(item["student_id"]),
+                            ),
+                        )
+                        if item["to_class_group"]:
+                            new_classes.add(item["to_class_group"])
+                    elif item["action"] == "GRADUATE":
+                        conn.execute(
+                            """
+                            UPDATE students
+                            SET academic_status = 'GRADUATED', graduated_year = ?
+                            WHERE id = ?
+                            """,
+                            (eff_year, int(item["student_id"])),
+                        )
+
+                if new_classes:
+                    conn.executemany(
+                        "INSERT OR IGNORE INTO master_options (category, option_value) VALUES ('CLASS_LEVEL', ?)",
+                        [(c,) for c in sorted(new_classes)],
+                    )
+
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+
+        plan["executed"] = True
+        self._options_cache.pop("CLASS_LEVEL", None)
+        self.data_version += 1
+
+        summary_parts = [f"{k}: {v}" for k, v in plan["promotion_summary"].items()]
+        grad_parts = [f"{k}: {v}" for k, v in plan["graduation_summary"].items()]
+        detail_msg = (
+            f"Promoted {plan['promoted_count']} students ({', '.join(summary_parts) or 'none'}), "
+            f"graduated {plan['graduated_count']} ({', '.join(grad_parts) or 'none'}), "
+            f"skipped {plan['skipped_count']}."
+        )
+        self.log_audit(actor, role, "STUDENT_PROMOTE", eff_year, detail_msg)
+        return plan
+
     def get_distinct_student_departments(self) -> List[str]:
         return self.get_options("DEPARTMENT")
 
@@ -2629,9 +4102,6 @@ class DatabaseManager:
 
     def void_transaction(self, tx_code: str, reason: str, actor: str, role: str) -> bool:
         return self.void_receipt(tx_code, reason, actor, role)
-
-    def get_budgets(self) -> List[Dict[str, Any]]:
-        return []
 
     # ------------------------------------------------------------------
     # Course Registration (บัตรลงทะเบียนรายวิชา อศท.28)
@@ -2653,6 +4123,8 @@ class DatabaseManager:
         actor: str = "admin",
         role: str = "ADMIN",
     ) -> bool:
+        if not SecurityManager.has_permission(role, "students.manage"):
+            raise PermissionError("สิทธิ์ผู้ใช้งานของคุณไม่สามารถแก้ไขรายวิชาในระบบได้")
         code = (course_code or "").strip()
         name = (course_name or "").strip()
         if not code or not name:
@@ -2677,7 +4149,305 @@ class DatabaseManager:
         self.log_audit(actor, role, "COURSE_UPSERT", code, f"Saved course {code} {name} ({theory_hours}-{practice_hours}-{credits})")
         return True
 
-    def get_student_registered_courses(self, student_code: str, term_code: str = "2/2569") -> List[Dict[str, Any]]:
+    def delete_course_catalog(
+        self,
+        course_code: str,
+        actor: str = "admin",
+        role: str = "ADMIN",
+    ) -> bool:
+        if not SecurityManager.has_permission(role, "students.manage"):
+            raise PermissionError("สิทธิ์ผู้ใช้งานของคุณไม่สามารถลบรายวิชาในระบบได้")
+        code = (course_code or "").strip()
+        if not code:
+            return False
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM course_catalog WHERE course_code = ?", (code,))
+            conn.commit()
+            deleted = cur.rowcount > 0
+        if deleted:
+            self.data_version += 1
+            self.log_audit(actor, role, "COURSE_DELETE", code, f"Deleted course {code} from catalog")
+        return deleted
+
+    def get_course_sets(
+        self,
+        search: str = "",
+        class_level: str = "",
+        academic_year: str = "",
+    ) -> List[Dict[str, Any]]:
+        """Returns all reusable course sets with their child items and credit totals."""
+        with self._connect() as conn:
+            where = []
+            params: List[Any] = []
+            q = (search or "").strip().lower()
+            if q:
+                where.append(
+                    "(LOWER(set_name) LIKE ? OR LOWER(major) LIKE ? OR LOWER(class_level) LIKE ? OR LOWER(academic_year) LIKE ?)"
+                )
+                like_q = f"%{q}%"
+                params.extend([like_q, like_q, like_q, like_q])
+            if class_level and class_level not in ("ALL", "ทั้งหมด"):
+                where.append("class_level = ?")
+                params.append(class_level.strip())
+            if academic_year and academic_year not in ("ALL", "ทั้งหมด"):
+                where.append("academic_year = ?")
+                params.append(academic_year.strip())
+
+            sql = "SELECT * FROM course_sets"
+            if where:
+                sql += " WHERE " + " AND ".join(where)
+            sql += " ORDER BY id DESC"
+            set_rows = conn.execute(sql, tuple(params)).fetchall()
+            if not set_rows:
+                return []
+
+            set_ids = [int(r["id"]) for r in set_rows]
+            ph = ",".join("?" for _ in set_ids)
+            item_rows = conn.execute(
+                f"SELECT * FROM course_set_items WHERE set_id IN ({ph}) ORDER BY set_id ASC, line_no ASC, id ASC",
+                tuple(set_ids),
+            ).fetchall()
+            items_by_set: Dict[int, List[Dict[str, Any]]] = {sid: [] for sid in set_ids}
+            for ir in item_rows:
+                items_by_set[int(ir["set_id"])].append(dict(ir))
+
+            results: List[Dict[str, Any]] = []
+            for r in set_rows:
+                d = dict(r)
+                items = items_by_set.get(int(r["id"]), [])
+                d["items"] = items
+                d["course_count"] = len(items)
+                d["total_theory"] = sum(int(it.get("theory_hours", 0) or 0) for it in items)
+                d["total_practice"] = sum(int(it.get("practice_hours", 0) or 0) for it in items)
+                d["total_credits"] = sum(int(it.get("credits", 0) or 0) for it in items)
+                results.append(d)
+            return results
+
+    def get_course_set_by_id(self, set_id: int) -> Optional[Dict[str, Any]]:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM course_sets WHERE id = ?", (int(set_id),)).fetchone()
+            if not row:
+                return None
+            items = [
+                dict(ir)
+                for ir in conn.execute(
+                    "SELECT * FROM course_set_items WHERE set_id = ? ORDER BY line_no ASC, id ASC",
+                    (int(set_id),),
+                ).fetchall()
+            ]
+            d = dict(row)
+            d["items"] = items
+            d["course_count"] = len(items)
+            d["total_theory"] = sum(int(it.get("theory_hours", 0) or 0) for it in items)
+            d["total_practice"] = sum(int(it.get("practice_hours", 0) or 0) for it in items)
+            d["total_credits"] = sum(int(it.get("credits", 0) or 0) for it in items)
+            return d
+
+    def save_course_set(
+        self,
+        set_name: str,
+        items: List[Dict[str, Any]],
+        class_level: str = "",
+        major: str = "",
+        academic_year: str = "",
+        description: str = "",
+        set_id: Optional[int] = None,
+        actor: str = "admin",
+        role: str = "ADMIN",
+    ) -> int:
+        """Creates or updates a reusable course set (e.g., 'ปวช.1 คอมพิวเตอร์โปรแกรมเมอร์ ปี 2569')."""
+        if not SecurityManager.has_permission(role, "students.manage"):
+            raise PermissionError("สิทธิ์ผู้ใช้งานของคุณไม่สามารถจัดการชุดรายวิชาได้")
+        clean_name = (set_name or "").strip()
+        if not clean_name:
+            raise ValueError("กรุณาระบุชื่อชุดรายวิชา (เช่น ปวช.1 คอมพิวเตอร์โปรแกรมเมอร์ ปี 2569)")
+        if not items:
+            raise ValueError("กรุณาเลือกรายวิชาอย่างน้อย 1 วิชาในชุดรายวิชา")
+
+        now_ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with self._connect() as conn:
+            target_id = int(set_id) if set_id is not None else None
+            if target_id is None:
+                existing = conn.execute(
+                    "SELECT id FROM course_sets WHERE set_name = ?",
+                    (clean_name,),
+                ).fetchone()
+                if existing:
+                    target_id = int(existing["id"])
+
+            if target_id is not None:
+                conn.execute(
+                    """
+                    UPDATE course_sets
+                    SET set_name = ?, class_level = ?, major = ?, academic_year = ?, description = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        clean_name,
+                        (class_level or "").strip(),
+                        (major or "").strip(),
+                        (academic_year or "").strip(),
+                        (description or "").strip(),
+                        target_id,
+                    ),
+                )
+                conn.execute("DELETE FROM course_set_items WHERE set_id = ?", (target_id,))
+            else:
+                cur = conn.execute(
+                    """
+                    INSERT INTO course_sets (set_name, class_level, major, academic_year, description, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        clean_name,
+                        (class_level or "").strip(),
+                        (major or "").strip(),
+                        (academic_year or "").strip(),
+                        (description or "").strip(),
+                        now_ts,
+                    ),
+                )
+                target_id = int(cur.lastrowid)
+
+            for idx, c in enumerate(items, start=1):
+                ccode = str(c.get("course_code", "")).strip()
+                cname = str(c.get("course_name", "")).strip()
+                if not ccode or not cname:
+                    continue
+                th = int(float(c.get("theory_hours", 0) or 0))
+                pr = int(float(c.get("practice_hours", 0) or 0))
+                cr = int(float(c.get("credits", 0) or 0))
+                conn.execute(
+                    """
+                    INSERT INTO course_set_items
+                    (set_id, line_no, course_code, course_name, theory_hours, practice_hours, credits)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (target_id, idx, ccode, cname, th, pr, cr),
+                )
+                # Keep course_catalog in sync so newly added courses are available everywhere
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO course_catalog
+                    (course_code, course_name, theory_hours, practice_hours, credits, major, class_level)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (ccode, cname, th, pr, cr, (major or "").strip() or "ทั่วไป", (class_level or "").strip() or "ปวช.1"),
+                )
+            conn.commit()
+
+        self.data_version += 1
+        self.log_audit(
+            actor,
+            role,
+            "COURSE_SET_SAVE",
+            clean_name,
+            f"Saved course set '{clean_name}' ({len(items)} courses)",
+        )
+        return target_id
+
+    def delete_course_set(
+        self,
+        set_id: int,
+        actor: str = "admin",
+        role: str = "ADMIN",
+    ) -> bool:
+        if not SecurityManager.has_permission(role, "students.manage"):
+            raise PermissionError("สิทธิ์ผู้ใช้งานของคุณไม่สามารถลบชุดรายวิชาได้")
+        with self._connect() as conn:
+            row = conn.execute("SELECT set_name FROM course_sets WHERE id = ?", (int(set_id),)).fetchone()
+            if not row:
+                return False
+            sname = str(row["set_name"])
+            conn.execute("DELETE FROM course_set_items WHERE set_id = ?", (int(set_id),))
+            conn.execute("DELETE FROM course_sets WHERE id = ?", (int(set_id),))
+            conn.commit()
+        self.data_version += 1
+        self.log_audit(actor, role, "COURSE_SET_DELETE", sname, f"Deleted course set '{sname}'")
+        return True
+
+    def apply_course_set_to_classroom(
+        self,
+        set_id: int,
+        class_group: str,
+        term_code: str = "",
+        major_filter: str = "ALL",
+        actor: str = "admin",
+        role: str = "ADMIN",
+    ) -> Dict[str, Any]:
+        """Applies a saved course set to every active student in a classroom and updates their registered credits."""
+        if not SecurityManager.has_permission(role, "students.manage"):
+            raise PermissionError("สิทธิ์ผู้ใช้งานของคุณไม่สามารถกำหนดชุดรายวิชาให้ห้องเรียนได้")
+        cset = self.get_course_set_by_id(set_id)
+        if not cset or not cset.get("items"):
+            raise ValueError("ไม่พบชุดรายวิชาหรือชุดรายวิชานี้ยังไม่มีรายวิชา")
+
+        cls_clean = (class_group or "").strip()
+        if not cls_clean or cls_clean in ("ALL", "ทั้งหมด"):
+            raise ValueError("กรุณาเลือกห้องเรียนที่ต้องการกำหนดชุดรายวิชา")
+
+        students = self.get_students(
+            level_filter=cls_clean,
+            major_filter=major_filter if major_filter not in ("", "ทั้งหมด") else "ALL",
+            limit=1000,
+            offset=0,
+        )
+        if not students:
+            raise ValueError(f"ไม่พบรายชื่อนักศึกษาในห้อง '{cls_clean}'")
+
+        items = cset["items"]
+        total_credits = sum(int(float(c.get("credits", 0) or 0)) for c in items)
+        with self._connect() as conn:
+            eff_term = (term_code or "").strip() or self._get_active_term_code_conn(conn)
+            for stu in students:
+                scode = str(stu["student_code"]).strip()
+                sid = int(stu["id"])
+                conn.execute("DELETE FROM student_course_registrations WHERE student_code = ?", (scode,))
+                for idx, c in enumerate(items, start=1):
+                    conn.execute(
+                        """
+                        INSERT INTO student_course_registrations
+                        (student_code, term_code, line_no, course_code, course_name, theory_hours, practice_hours, credits)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            scode,
+                            eff_term,
+                            idx,
+                            str(c.get("course_code", "")).strip(),
+                            str(c.get("course_name", "")).strip(),
+                            int(float(c.get("theory_hours", 0) or 0)),
+                            int(float(c.get("practice_hours", 0) or 0)),
+                            int(float(c.get("credits", 0) or 0)),
+                        ),
+                    )
+                conn.execute(
+                    "UPDATE students SET registered_credits = ? WHERE id = ?",
+                    (total_credits, sid),
+                )
+                conn.execute(
+                    "UPDATE student_enrollments SET registered_credits = ? WHERE student_id = ? AND term_code = ?",
+                    (total_credits, sid, eff_term),
+                )
+            conn.commit()
+
+        self.data_version += 1
+        self.log_audit(
+            actor,
+            role,
+            "COURSE_SET_APPLY_ROOM",
+            f"{cls_clean}:{cset['set_name']}",
+            f"Applied course set '{cset['set_name']}' ({len(items)} courses, {total_credits} credits) to {len(students)} students in {cls_clean}",
+        )
+        return {
+            "set_name": cset["set_name"],
+            "class_group": cls_clean,
+            "student_count": len(students),
+            "course_count": len(items),
+            "total_credits": total_credits,
+        }
+
+    def get_student_registered_courses(self, student_code: str, term_code: Optional[str] = None) -> List[Dict[str, Any]]:
         clean_code = (student_code or "").strip()
         if not clean_code:
             return []
@@ -2700,10 +4470,14 @@ class DatabaseManager:
         actor: str = "admin",
         role: str = "ADMIN",
     ) -> bool:
+        if not SecurityManager.has_permission(role, "students.manage"):
+            raise PermissionError("สิทธิ์ผู้ใช้งานของคุณไม่สามารถบันทึกรายวิชาลงทะเบียนของนักศึกษาได้")
         code = (student_code or "").strip()
         if not code:
             raise ValueError("กรุณาเลือกนักศึกษา")
+        total_credits = sum(int(float(c.get("credits", 0) or 0)) for c in courses_list)
         with self._connect() as conn:
+            eff_term = (term_code or "").strip() or self._get_active_term_code_conn(conn)
             conn.execute("DELETE FROM student_course_registrations WHERE student_code = ?", (code,))
             for idx, c in enumerate(courses_list, start=1):
                 conn.execute(
@@ -2714,7 +4488,7 @@ class DatabaseManager:
                     """,
                     (
                         code,
-                        (term_code or "2/2569").strip(),
+                        eff_term,
                         idx,
                         str(c.get("course_code", "")).strip(),
                         str(c.get("course_name", "")).strip(),
@@ -2723,7 +4497,15 @@ class DatabaseManager:
                         int(float(c.get("credits", 0))),
                     ),
                 )
+            stu_row = conn.execute("SELECT id FROM students WHERE student_code = ?", (code,)).fetchone()
+            if stu_row:
+                sid = int(stu_row["id"])
+                conn.execute("UPDATE students SET registered_credits = ? WHERE id = ?", (total_credits, sid))
+                conn.execute(
+                    "UPDATE student_enrollments SET registered_credits = ? WHERE student_id = ? AND term_code = ?",
+                    (total_credits, sid, eff_term),
+                )
             conn.commit()
         self.data_version += 1
-        self.log_audit(actor, role, "COURSE_REGISTER", code, f"Registered {len(courses_list)} courses for {code}")
+        self.log_audit(actor, role, "COURSE_REGISTER", code, f"Registered {len(courses_list)} courses ({total_credits} credits) for {code}")
         return True

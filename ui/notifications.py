@@ -33,7 +33,25 @@ def _get_active_parent(parent: Optional[Any] = None) -> Optional[Any]:
     return None
 
 
-class ModernDialog(ctk.CTkToplevel):
+class SafeToplevelMixin:
+    """Shared safe focus/titlebar guards for CustomTkinter Toplevel windows during teardown."""
+
+    def _revert_withdraw_after_windows_set_titlebar_color(self) -> None:
+        try:
+            if self.winfo_exists():
+                super()._revert_withdraw_after_windows_set_titlebar_color()
+        except Exception:
+            pass
+
+    def focus_set(self) -> None:
+        try:
+            if hasattr(self, "winfo_exists") and self.winfo_exists():
+                super().focus_set()
+        except Exception:
+            pass
+
+
+class ModernDialog(SafeToplevelMixin, ctk.CTkToplevel):
     """
     Sleek, Modern Modal Dialog matching the Corporate Navy & Slate Design System.
     Features:
@@ -291,22 +309,8 @@ class ModernDialog(ctk.CTkToplevel):
                 return
         self._on_close()
 
-    def _revert_withdraw_after_windows_set_titlebar_color(self):
-        try:
-            if self.winfo_exists():
-                super()._revert_withdraw_after_windows_set_titlebar_color()
-        except Exception:
-            pass
-
     def _on_close(self):
         self.destroy()
-
-    def focus_set(self):
-        try:
-            if hasattr(self, "winfo_exists") and self.winfo_exists():
-                super().focus_set()
-        except Exception:
-            pass
 
     def destroy(self):
         try:
@@ -320,7 +324,7 @@ class ModernDialog(ctk.CTkToplevel):
             pass
 
 
-class ModernToast(ctk.CTkToplevel):
+class ModernToast(SafeToplevelMixin, ctk.CTkToplevel):
     """
     Non-blocking, sleek floating toast notification that slides in at the bottom-right
     of the active window and automatically fades out without freezing the UI.
@@ -381,7 +385,7 @@ class ModernToast(ctk.CTkToplevel):
             ctk.CTkLabel(
                 content,
                 text=message,
-                font=(AppTheme.FONT_FAMILY, 11),
+                font=(AppTheme.FONT_FAMILY, 12),
                 text_color="#64748B",
                 anchor="w",
             ).pack(fill="x", pady=(2, 0))
@@ -405,16 +409,19 @@ class ModernToast(ctk.CTkToplevel):
         tw, th = 350, 70 if message else 54
         if actual_parent:
             try:
-                actual_parent.update_idletasks()
-                px = actual_parent.winfo_rootx()
-                py = actual_parent.winfo_rooty()
                 pw = actual_parent.winfo_width()
                 ph = actual_parent.winfo_height()
+                if pw <= 1 or ph <= 1:
+                    actual_parent.update_idletasks()
+                    pw = actual_parent.winfo_width()
+                    ph = actual_parent.winfo_height()
+                px = actual_parent.winfo_rootx()
+                py = actual_parent.winfo_rooty()
                 tx = px + pw - tw - 24
                 ty = py + ph - th - 24
                 self.geometry(f"{tw}x{th}+{tx}+{ty}")
                 self.deiconify()
-                self.after(duration_ms, self.destroy)
+                self.after(duration_ms, self._safe_destroy)
                 return
             except Exception:
                 pass
@@ -427,24 +434,10 @@ class ModernToast(ctk.CTkToplevel):
         self.deiconify()
         self.after(duration_ms, self._safe_destroy)
 
-    def _revert_withdraw_after_windows_set_titlebar_color(self):
-        try:
-            if self.winfo_exists():
-                super()._revert_withdraw_after_windows_set_titlebar_color()
-        except Exception:
-            pass
-
     def _safe_destroy(self):
         try:
             if self.winfo_exists():
                 self.destroy()
-        except Exception:
-            pass
-
-    def focus_set(self):
-        try:
-            if hasattr(self, "winfo_exists") and self.winfo_exists():
-                super().focus_set()
         except Exception:
             pass
 
@@ -628,23 +621,30 @@ def highlight_missing_field(widget: Any, message: Optional[str] = None, show_toa
         except Exception:
             pass
 
-    # Attach programmatic reset function
+    # Attach programmatic reset function and auto-restore triggers once per widget
     widget._reset_missing_highlight = reset_styling
 
-    # Attach auto-restore triggers to widget and inner entry if present
-    targets = [widget]
-    if hasattr(widget, "_entry") and widget._entry:
-        targets.append(widget._entry)
-    if hasattr(widget, "entry") and widget.entry:
-        targets.append(widget.entry)
+    if not getattr(widget, "_highlight_bindings_attached", False):
+        widget._highlight_bindings_attached = True
 
-    for tgt in targets:
-        try:
-            tgt.bind("<KeyRelease>", reset_styling, add="+")
-            tgt.bind("<FocusIn>", reset_styling, add="+")
-            tgt.bind("<Button-1>", reset_styling, add="+")
-        except Exception:
-            pass
+        def _on_interact_reset(*_):
+            cb = getattr(widget, "_reset_missing_highlight", None)
+            if callable(cb):
+                cb()
+
+        targets = [widget]
+        if hasattr(widget, "_entry") and widget._entry:
+            targets.append(widget._entry)
+        if hasattr(widget, "entry") and widget.entry:
+            targets.append(widget.entry)
+
+        for tgt in targets:
+            try:
+                tgt.bind("<KeyRelease>", _on_interact_reset, add="+")
+                tgt.bind("<FocusIn>", _on_interact_reset, add="+")
+                tgt.bind("<Button-1>", _on_interact_reset, add="+")
+            except Exception:
+                pass
 
     # Smooth 3-pulse animation timeline (Gentle Crimson / Coral Ring)
     pulse_frames = [

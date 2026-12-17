@@ -1,7 +1,9 @@
 import markdown
 import os
 
-with open('DOCUMENTATION.md', 'r', encoding='utf-8') as f:
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+
+with open(os.path.join(SCRIPT_DIR, 'DOCUMENTATION.md'), 'r', encoding='utf-8') as f:
     md_content = f.read()
 
 # Convert markdown to html
@@ -376,7 +378,8 @@ html_template = """<!DOCTYPE html>
 </html>
 """
 
-with open('DOCUMENTATION.html', 'w', encoding='utf-8') as f:
+out_html_path = os.path.join(SCRIPT_DIR, 'DOCUMENTATION.html')
+with open(out_html_path, 'w', encoding='utf-8') as f:
     f.write(html_template)
 
-print('Successfully generated DOCUMENTATION.html!')
+print(f'Successfully generated {out_html_path}!')

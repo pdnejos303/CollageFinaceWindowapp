@@ -1,0 +1,112 @@
+# Minimal valid SPVC v2.1 smoke-test config (lint -> generate -> validate).
+# Zero-Vision: NEVER read generated PDFs/PNGs with read_file; use validate_spvc_docx.py --pdf --compact & inspect_source_data.py.
+settings:
+  document_mode: "report"
+  font_name: "TH Sarabun New"
+  front_matter_page_numbers: "thaiLetters"
+  table_border_style: "academic_double"
+  bibliography_alignment: "left"
+  heading_style: "numbered"
+
+metadata:
+  college_name_th: "วิทยาลัยอาชีวศึกษาสุพรรณบุรี"
+  college_name_en: "Suphanburi Vocational College"
+  office_th: "สำนักงานคณะกรรมการการอาชีวศึกษา กระทรวงศึกษาธิการ"
+  logo_path: ""
+  document_type_th: "รายงานโครงงานพัฒนาสมรรถนะวิชาชีพ"
+  project_title_th: "ระบบบันทึกและออกใบรับรองเอกสารต้นแบบ"
+  project_title_en: "Prototype Document Recording and Certification System"
+  level_th: "ประกาศนียบัตรวิชาชีพชั้นสูง (ปวส.)"
+  department_th: "สาขาวิชาเทคโนโลยีสารสนเทศ"
+  course_code_th: "30901-8501 โครงงาน"
+  semester_th: "ภาคเรียนที่ 2"
+  academic_year_th: "2569"
+  academic_year_en: "2026"
+  authors:
+    - name_th: "[กรอกข้อมูลจริง: นายสมชาย ตัวอย่าง]"
+      name_en: "[Fill: Mr. Somchai Example]"
+      student_id: "[กรอกข้อมูลจริง: 67309010001]"
+      role: "ผู้จัดทำ"
+      bio: {photo_path: "", birth_date: "[กรอกข้อมูลจริง: 1 ม.ค. 2548]", address: "[กรอกข้อมูลจริง: จ.สุพรรณบุรี]", education: ["ปวส. เทคโนโลยีสารสนเทศ วอศ.สุพรรณบุรี (2569)"], contact: "[กรอกข้อมูลจริง: example@spvc.ac.th]"}
+  advisors: [{role: "ครูที่ปรึกษาโครงงาน", name: "[กรอกข้อมูลจริง: อาจารย์ที่ปรึกษา]"}]
+  approval:
+    committee:
+      - {role: "ประธานกรรมการ", name: "[กรอกข้อมูลจริง: ประธานกรรมการ]"}
+      - {role: "กรรมการและเลขานุการ", name: "[กรอกข้อมูลจริง: กรรมการและเลขานุการ]"}
+    department_head: {role: "หัวหน้าแผนกวิชา", name: "[กรอกข้อมูลจริง: หัวหน้าแผนกวิชา]"}
+    director: {role: "ผู้อำนวยการสถานศึกษา", name: "[กรอกข้อมูลจริง: ผู้อำนวยการ]"}
+    approval_date_th: "[กรอกข้อมูลจริง: วันที่ ... กุมภาพันธ์ พ.ศ. 2569]"
+
+abstract_th:
+  paragraphs: ["รายงานต้นแบบ 5 บทตามมาตรฐาน สอศ./SPVC ครบส่วนหน้า เนื้อหา ตาราง สมการ OMML โค้ด และการอ้างอิงนาม-ปี"]
+  keywords: ["โครงงานพัฒนาสมรรถนะวิชาชีพ", "ระบบสารสนเทศ"]
+abstract_en:
+  paragraphs: ["Minimal 5-chapter SPVC vocational report verifying deterministic generation, OVEC typography, and Zero-Vision OOXML/PDF QA."]
+  keywords: ["Vocational Project", "Information System"]
+acknowledgement:
+  paragraphs: ["ขอขอบพระคุณครูที่ปรึกษาและคณะกรรมการสอบโครงงานที่ให้คำแนะนำจนโครงงานสำเร็จลุล่วง"]
+  sign_off: "ผู้จัดทำ"
+
+chapters:
+  - number: 1
+    title: "บทนำ"
+    sections:
+      - {id: "1.1", title: "ความเป็นมาและความสำคัญของปัญหา", blocks: [{type: "paragraph", text: "การจัดการเอกสารอาศัย **ระบบสารสนเทศ (Information System)** ตามเกณฑ์โครงงานอาชีวศึกษา (คณะกรรมการการอาชีวศึกษา, สำนักงาน. 2563 : 57)"}]}
+      - id: "1.2"
+        title: "วัตถุประสงค์ของการวิจัย"
+        blocks:
+          - {type: "subheading", level: 2, in_toc: false, title: "โครงงานวิจัยฉบับนี้มีวัตถุประสงค์เพื่อ"}
+          - {type: "list", style: "numbered", items: ["พัฒนาระบบบันทึกเอกสารต้นแบบ", "ทดสอบและประเมินความพึงพอใจของระบบ"]}
+      - {id: "1.3", title: "สมมติฐานการวิจัย", blocks: [{type: "paragraph", text: "ระบบต้นแบบผ่านเกณฑ์การทดสอบอัตโนมัติครบทุกกรณีทดสอบ"}]}
+  - number: 2
+    title: "เอกสารและงานวิจัยที่เกี่ยวข้อง"
+    sections:
+      - id: "2.1"
+        title: "แนวคิดและเทคโนโลยีที่เกี่ยวข้อง"
+        blocks:
+          - {type: "paragraph", text: "วงจร SDLC ของซอมเมอร์วิลล์ (Sommerville. 2016 : 30) ช่วยควบคุมคุณภาพเชิงโครงสร้าง"}
+          - {type: "code", language: "sql", caption: "โครงสร้างตารางเอกสารต้นแบบ", code: "CREATE TABLE docs (doc_id INTEGER PRIMARY KEY, title TEXT NOT NULL);"}
+  - number: 3
+    title: "วิธีดำเนินการวิจัย"
+    sections:
+      - id: "3.1"
+        title: "แผนการดำเนินงานและสถิติที่ใช้"
+        blocks:
+          - {type: "paragraph", text: "แผนดำเนินงาน 18 สัปดาห์ดัง {{ref:tbl_plan}} คำนวณค่าเฉลี่ยด้วยสูตร (3.1) และแปลผล 5 ระดับตามเกณฑ์บุญชม ศรีสะอาด (2560 : 121)"}
+          - type: "table"
+            id: "tbl_plan"
+            title: "แผนการดำเนินงานโครงงาน 18 สัปดาห์"
+            headers: ["ขั้นตอน", "สัปดาห์", "ผลลัพธ์หลัก"]
+            col_widths: ["35%", "20%", "45%"]
+            align: ["left", "center", "left"]
+            split_at_rows: [2, 2]
+            summary_rows: [-1]
+            rows:
+              - ["ขั้นเตรียมการ", "1-4", "แบบเสนอโครงงาน"]
+              - ["ขั้นออกแบบ", "5-8", "ฐานข้อมูลและหน้าจอ"]
+              - ["ขั้นพัฒนาและทดสอบ", "9-14", "ระบบต้นแบบและรายงาน"]
+              - [{"text": "รวมระยะเวลา (นำเสนอ 15-18)", "colspan": 2, "rowspan": 1}, "18 สัปดาห์"]
+            source: "สำนักงานคณะกรรมการการอาชีวศึกษา (2563 : 72-73)"
+          - {type: "equation", formula: "\\bar{x} = \\frac{\\sum x}{n}", number: "(3.1)"}
+  - number: 4
+    title: "ผลการวิเคราะห์ข้อมูล"
+    sections:
+      - {id: "4.1", title: "ผลการทดสอบระบบ", blocks: [{type: "paragraph", text: "ผลทดสอบตาม {{ref:tbl_plan}} ผ่าน 100% ส่วนผลแบบประเมินรอเก็บข้อมูลจริง [กรอกข้อมูลจริง: ค่าเฉลี่ยและ S.D.]"}]}
+  - number: 5
+    title: "สรุปผลการวิจัย อภิปรายผล และข้อเสนอแนะ"
+    title_lines: ["สรุปผลการวิจัย อภิปรายผล", "และข้อเสนอแนะ"]
+    sections:
+      - {id: "5.1", title: "สรุปและข้อเสนอแนะ", blocks: [{type: "list", style: "bullet", align: "left", items: ["**ความถูกต้อง (`test_pipeline.py`):** ผ่านครบทุกกรณีทดสอบ", "**ข้อเสนอแนะ:** ต่อยอดการสำรองข้อมูลอัตโนมัติ"]}]}
+
+bibliography:
+  auto_sort: true
+  thai:
+    - {author: "คณะกรรมการการอาชีวศึกษา, สำนักงาน.", title: "คู่มือการจัดโครงงานพัฒนาสมรรถนะวิชาชีพ.", rest: "[ออนไลน์]. สืบค้นเมื่อ 15 กุมภาพันธ์ 2569, จาก https://www.vec.go.th"}
+    - {author: "บุญชม ศรีสะอาด.", title: "การวิจัยเบื้องต้น.", rest: "พิมพ์ครั้งที่ 10. กรุงเทพฯ : สุวีริยาสาส์น, 2560."}
+  english:
+    - {author: "Sommerville, Ian.", title: "Software Engineering.", rest: "10th ed. Boston : Pearson, 2016."}
+
+appendices:
+  - {label: "ภาคผนวก ก", title: "สรุปโครงสร้างข้อมูล", blocks: [{type: "paragraph", text: "ตารางหลักประกอบด้วย doc_id (INTEGER) และ title (TEXT) ใช้เครื่องหมายถูก (/) ในแบบประเมิน"}]}
+
+author_biography_title: "ประวัติผู้จัดทำ"

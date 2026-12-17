@@ -5,7 +5,9 @@ Cohesive Navy, Slate & Soft Ice-Blue palette with zero clashing colors.
 
 
 class AppTheme:
-    FONT_FAMILY = "Tahoma"
+    # Leelawadee UI is Windows' native ClearType-hinted Thai + Latin UI font,
+    # avoiding Tahoma's legacy bitmap hinting and jagged Thai tone marks.
+    FONT_FAMILY = "Leelawadee UI"
     FONT_MONO = "Consolas"
 
     # Spacing & Control Sizing Tokens
@@ -19,11 +21,24 @@ class AppTheme:
     CTRL_H_LG = 42
 
     # Typography Tokens
-    FONT_TITLE = (FONT_FAMILY, 18, "bold")
-    FONT_SECTION = (FONT_FAMILY, 14, "bold")
-    FONT_BODY = (FONT_FAMILY, 13)
-    FONT_LABEL = (FONT_FAMILY, 12, "bold")
-    FONT_CAPTION = (FONT_FAMILY, 11)
+    FONT_TITLE = (FONT_FAMILY, 20, "bold")
+    FONT_SECTION = (FONT_FAMILY, 15, "bold")
+    FONT_BODY = (FONT_FAMILY, 14)
+    FONT_LABEL = (FONT_FAMILY, 13, "bold")
+    FONT_CAPTION = (FONT_FAMILY, 12)
+
+    @classmethod
+    def tk_font(cls, font_tuple, scale: float = 1.0):
+        """Convert a CTk pixel-size font tuple into a DPI-scaled negative-pixel Tk font tuple."""
+        if not isinstance(font_tuple, (tuple, list)) or len(font_tuple) < 2:
+            return font_tuple
+        family = font_tuple[0]
+        try:
+            size = int(font_tuple[1])
+        except (TypeError, ValueError):
+            return font_tuple
+        scaled_px = -max(10, round(abs(size) * max(0.5, float(scale))))
+        return (family, scaled_px, *font_tuple[2:])
 
     # Corner Radius (Pure Flat Rectangular Design - No Rounded Clutter)
     RADIUS = 0

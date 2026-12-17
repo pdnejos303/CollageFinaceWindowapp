@@ -1,12 +1,15 @@
 import datetime
+import inspect
 import os
 from tkinter import filedialog, messagebox
 from typing import Any, Callable, Dict, List, Optional
 import customtkinter as ctk
 
+from core import receipt_gallery
 from core.config import (
     format_next_receipt_number,
     format_receipt_date_thai,
+    get_default_term,
     normalize_template_style,
     save_config,
     split_receipt_prefix_and_number,
@@ -14,6 +17,7 @@ from core.config import (
 )
 from core.database import DatabaseManager, ReceiptNumberError
 from core.models import UserSession
+from core.security import SecurityManager
 from exporters.docx_exporter import DocxReceiptExporter
 from exporters.pdf_exporter import PdfReceiptExporter
 from ui.components import (
@@ -27,17 +31,13 @@ from ui.components import (
 )
 from ui.notifications import highlight_missing_field
 from ui.theme import AppTheme
+from ui.view_helpers import TEMPLATE_STYLE_OPTIONS
 
 try:
     import openpyxl
     from openpyxl.styles import Alignment, Font, PatternFill
 except ImportError:
     openpyxl = None
-
-TEMPLATE_STYLE_OPTIONS = [
-    "CLASSIC - ต้นฉบับทางการ (ตามแบบ EX 100%)",
-    "MODERN - รูปแบบทันสมัย (อัปเกรด)",
-]
 
 
 class BatchClassReceiptView(ctk.CTkFrame):
@@ -54,12 +54,19 @@ class BatchClassReceiptView(ctk.CTkFrame):
         config: Dict[str, Any],
         initial_cart: Optional[List[Dict[str, Any]]] = None,
         on_navigate: Optional[Callable[[str], None]] = None,
+        on_open_in_gallery: Optional[Callable[..., Any]] = None,
     ):
         super().__init__(parent, fg_color="transparent")
         self.db = db
         self.session = session
         self.config = config
         self.on_navigate = on_navigate
+        self.on_open_in_gallery = on_open_in_gallery
+        self._last_issued_receipt_no: Optional[str] = None
+        self._last_issued_image_path: Optional[str] = None
+        _role = getattr(self.session, "role", "") if self.session is not None else ""
+        self._can_issue_batch: bool = SecurityManager.has_permission(_role, "students.pay")
+        self._can_manage_students: bool = SecurityManager.has_permission(_role, "students.manage")
 
         # State data
         self.classroom_students: List[Dict[str, Any]] = []
@@ -68,13 +75,18 @@ class BatchClassReceiptView(ctk.CTkFrame):
         self.catalog_map: Dict[str, Dict[str, Any]] = {}
         self.selected_file_path: str = ""
         self._last_data_version: int = -1
+        self._student_source: Optional[str] = None
+        self._loaded_student_codes: List[str] = []
 
         # Master dropdown options
+        default_term = str(self.config.get("current_semester") or "").strip() or get_default_term()
         self.curricula = self.db.get_options("CURRICULUM") or ["หลักสูตรในระบบ-ปวช"]
         self.faculties = self.db.get_options("FACULTY") or ["บริหารธุรกิจ / พาณิชยกรรม"]
         self.departments = self.db.get_options("DEPARTMENT") or ["การบัญชี"]
         self.class_levels = self.db.get_options("CLASS_LEVEL") or ["ปวช.1/1"]
-        self.terms = self.db.get_options("TERM") or ["1/2569"]
+        self.terms = list(self.db.get_options("TERM") or [default_term])
+        if default_term and default_term not in self.terms:
+            self.terms.insert(0, default_term)
 
         # Variables
         self.curriculum_var = ctk.StringVar(value=self.curricula[0] if self.curricula else "หลักสูตรในระบบ-ปวช")
@@ -86,8 +98,8 @@ class BatchClassReceiptView(ctk.CTkFrame):
         self.fallback_fac_var = ctk.StringVar(value=self.faculties[0] if self.faculties else "บริหารธุรกิจ / พาณิชยกรรม")
         self.system_room_var = ctk.StringVar(value=self.class_levels[0] if self.class_levels else "ปวช.1/1")
 
-        curr_term = self.config.get("current_semester", "1/2569")
-        self.term_var = ctk.StringVar(value=curr_term if curr_term in self.terms else (self.terms[0] if self.terms else "1/2569"))
+        self.term_var = ctk.StringVar(value=default_term if default_term in self.terms else (self.terms[0] if self.terms else default_term))
+        self._last_synced_term: str = default_term
         self.pay_method_var = ctk.StringVar(value="เงินสด (Cash)")
         self.tpl_style_var = ctk.StringVar(
             value=TEMPLATE_STYLE_OPTIONS[1] if normalize_template_style(self.config.get("bill_template_style", "CLASSIC")) == "MODERN" else TEMPLATE_STYLE_OPTIONS[0]
@@ -103,6 +115,54 @@ class BatchClassReceiptView(ctk.CTkFrame):
             corner_radius=AppTheme.RADIUS_CARD,
         )
         header.pack(fill="x", pady=(0, AppTheme.SPACE_MD))
+        self._header = header
+
+        # Post-issue quick jump banner (hidden until a batch is issued)
+        self.last_batch_banner = ctk.CTkFrame(
+            self,
+            corner_radius=AppTheme.RADIUS_CARD,
+            fg_color="#ECFDF5",
+            border_width=1,
+            border_color="#A7F3D0",
+        )
+        b_in = ctk.CTkFrame(self.last_batch_banner, fg_color="transparent")
+        b_in.pack(fill="x", padx=14, pady=8)
+
+        self.lbl_last_batch = ctk.CTkLabel(
+            b_in,
+            text="",
+            font=(AppTheme.FONT_FAMILY, 12, "bold"),
+            text_color="#065F46",
+            anchor="w",
+        )
+        self.lbl_last_batch.pack(side="left", fill="x", expand=True, padx=(0, 10))
+
+        self.btn_open_batch_gallery = ctk.CTkButton(
+            b_in,
+            text="🖼️ เปิดดูในคลังภาพใบเสร็จ",
+            width=180,
+            height=30,
+            corner_radius=AppTheme.RADIUS_BTN,
+            fg_color=AppTheme.COLOR_SUCCESS,
+            hover_color=AppTheme.COLOR_SUCCESS_HOVER,
+            text_color="#FFFFFF",
+            font=(AppTheme.FONT_FAMILY, 12, "bold"),
+            command=self.open_last_batch_in_gallery,
+        )
+        self.btn_open_batch_gallery.pack(side="left", padx=(0, 6))
+
+        ctk.CTkButton(
+            b_in,
+            text="✕",
+            width=28,
+            height=28,
+            corner_radius=AppTheme.RADIUS_BTN,
+            fg_color="transparent",
+            hover_color="#D1FAE5",
+            text_color="#047857",
+            font=(AppTheme.FONT_FAMILY, 12, "bold"),
+            command=self._hide_last_batch_banner,
+        ).pack(side="left")
 
         header.add_action_button(
             "ดาวน์โหลดตัวอย่าง Excel",
@@ -170,6 +230,7 @@ class BatchClassReceiptView(ctk.CTkFrame):
             corner_radius=AppTheme.RADIUS_INPUT,
             font=AppTheme.FONT_LABEL,
             allow_custom=True,
+            command=self._on_term_changed,
         )
         self.opt_term.pack(side="left", padx=(0, 12))
 
@@ -209,13 +270,14 @@ class BatchClassReceiptView(ctk.CTkFrame):
 
         self.btn_issue_batch = ctk.CTkButton(
             ctrl_box,
-            text="ออกใบเสร็จทั้งห้อง (.pdf / .docx)",
+            text="ออกใบเสร็จทั้งห้อง (.pdf / .docx)" if self._can_issue_batch else "🔒 ออกใบเสร็จทั้งห้อง (ไม่มีสิทธิ์)",
             height=AppTheme.CTRL_H_LG,
             corner_radius=AppTheme.RADIUS_BTN,
-            fg_color=AppTheme.COLOR_PRIMARY_BLUE,
-            hover_color=AppTheme.COLOR_PRIMARY_BLUE_HOVER,
-            text_color="#FFFFFF",
+            fg_color=AppTheme.COLOR_PRIMARY_BLUE if self._can_issue_batch else AppTheme.COLOR_NEUTRAL_BTN,
+            hover_color=AppTheme.COLOR_PRIMARY_BLUE_HOVER if self._can_issue_batch else AppTheme.COLOR_NEUTRAL_BTN,
+            text_color="#FFFFFF" if self._can_issue_batch else AppTheme.COLOR_TEXT_MUTED,
             font=(AppTheme.FONT_FAMILY, 13, "bold"),
+            state="normal" if self._can_issue_batch else "disabled",
             command=self.issue_batch_classroom_receipts,
         )
         self.btn_issue_batch.pack(side="left")
@@ -291,10 +353,12 @@ class BatchClassReceiptView(ctk.CTkFrame):
         # Dedicated source container for options
         self.f_source_container = ctk.CTkFrame(p_top, fg_color="transparent")
         self.f_source_container.pack(fill="x", padx=16, pady=(0, 8))
+        self.f_source_container.grid_rowconfigure(0, weight=1)
+        self.f_source_container.grid_columnconfigure(0, weight=1)
 
         # Mode A: File Import Options (Clean 2-row layout for left-right split)
         self.f_file_options = ctk.CTkFrame(self.f_source_container, fg_color="transparent")
-        self.f_file_options.pack(fill="x")
+        self.f_file_options.grid(row=0, column=0, sticky="nsew")
 
         f_file_r1 = ctk.CTkFrame(self.f_file_options, fg_color="transparent")
         f_file_r1.pack(fill="x", pady=(0, 6))
@@ -368,10 +432,11 @@ class BatchClassReceiptView(ctk.CTkFrame):
         # Student Table
         stu_columns = [
             ("no", "#", 40, "center"),
-            ("code", "รหัสนักศึกษา", 115, "center"),
-            ("name", "ชื่อ-นามสกุล", 200, "w"),
-            ("class", "ห้องเรียน", 95, "center"),
-            ("major", "สาขาวิชา", 170, "w"),
+            ("code", "รหัสนักศึกษา", 110, "center"),
+            ("name", "ชื่อ-นามสกุล", 175, "w"),
+            ("class", "ห้องเรียน", 85, "center"),
+            ("major", "สาขาวิชา", 130, "w"),
+            ("status", "สถานะ (ภาคนี้)", 110, "center"),
         ]
         self.tbl_students = DataTable(
             p_top,
@@ -464,9 +529,22 @@ class BatchClassReceiptView(ctk.CTkFrame):
 
         ctk.CTkButton(
             f_line1,
+            text="☑️ ติ๊กเลือกหลายรายการ",
+            height=AppTheme.CTRL_H_MD,
+            width=155,
+            corner_radius=AppTheme.RADIUS_BTN,
+            fg_color=AppTheme.COLOR_PRIMARY_BLUE,
+            hover_color=AppTheme.COLOR_PRIMARY_BLUE_HOVER,
+            text_color="#FFFFFF",
+            font=(AppTheme.FONT_FAMILY, 12, "bold"),
+            command=self.open_multi_fee_picker_modal,
+        ).pack(side="left", padx=(0, 6))
+
+        ctk.CTkButton(
+            f_line1,
             text="ดึงค่าเทอมมาตรฐาน",
             height=AppTheme.CTRL_H_MD,
-            width=140,
+            width=135,
             corner_radius=AppTheme.RADIUS_BTN,
             fg_color=AppTheme.COLOR_SECONDARY_BG,
             hover_color=AppTheme.COLOR_SECONDARY_HOVER,
@@ -551,38 +629,180 @@ class BatchClassReceiptView(ctk.CTkFrame):
             self.classroom_fees = list(initial_cart)
             self.refresh_fee_table()
 
-    def on_show(self):
-        """Refresh dropdown options and fee catalog only if DB data_version changed."""
-        current_version = getattr(self.db, "data_version", None)
-        if current_version is not None and current_version == getattr(self, "_last_data_version", -1):
-            return
+    def _get_selected_term(self) -> str:
+        """Returns the currently selected term or falls back to config/current Buddhist year term."""
+        val = self.term_var.get().strip() if hasattr(self, "term_var") else ""
+        if val:
+            return val
+        return str(self.config.get("current_semester") or "").strip() or get_default_term()
+
+    def _call_db_with_term(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        """Calls a DatabaseManager student query passing term_code when supported."""
+        term_code = self._get_selected_term()
+        try:
+            sig = inspect.signature(fn)
+            params = sig.parameters
+            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            if has_var_kw or "term_code" in params:
+                kwargs["term_code"] = term_code
+        except (TypeError, ValueError):
+            pass
+        return fn(*args, **kwargs)
+
+    @staticmethod
+    def _format_student_term_status(student: Dict[str, Any]) -> str:
+        """Formats per-term student payment status for the classroom roster table."""
+        status = str(student.get("status") or "UNPAID").strip().upper()
+        try:
+            paid = float(student.get("paid_amount") or 0.0)
+        except (TypeError, ValueError):
+            paid = 0.0
+        if status == "PAID":
+            return "ชำระครบ"
+        if status == "PARTIAL" or paid > 0:
+            return f"ค้างบางส่วน (฿{paid:,.0f})"
+        return "ยังไม่ชำระ"
+
+    def _refresh_master_options(self, sync_active_term: bool = False) -> None:
+        """Reloads dropdown options from DB and optionally syncs term_var to config's active term."""
+        curr_term = str(self.config.get("current_semester") or "").strip() or get_default_term()
         self.curricula = self.db.get_options("CURRICULUM") or ["หลักสูตรในระบบ-ปวช"]
         self.faculties = self.db.get_options("FACULTY") or ["บริหารธุรกิจ / พาณิชยกรรม"]
         self.departments = self.db.get_options("DEPARTMENT") or ["การบัญชี"]
         self.class_levels = self.db.get_options("CLASS_LEVEL") or ["ปวช.1/1"]
-        self.terms = self.db.get_options("TERM") or ["1/2569"]
+        self.terms = list(self.db.get_options("TERM") or [curr_term])
+        if curr_term and curr_term not in self.terms:
+            self.terms.insert(0, curr_term)
+
         self.opt_term.configure(values=self.terms)
         self.opt_fallback_cls.configure(values=self.class_levels)
         self.opt_fallback_dept.configure(values=self.departments)
         self.opt_system_room.configure(values=self.class_levels)
         self.opt_curriculum.configure(values=self.curricula)
+
+        selected_term = self.term_var.get().strip()
+        if sync_active_term or not selected_term or selected_term not in self.terms:
+            self.term_var.set(curr_term if curr_term in self.terms else (self.terms[0] if self.terms else curr_term))
+
+        self.tpl_style_var.set(
+            TEMPLATE_STYLE_OPTIONS[1]
+            if normalize_template_style(self.config.get("bill_template_style", "CLASSIC")) == "MODERN"
+            else TEMPLATE_STYLE_OPTIONS[0]
+        )
+        if hasattr(self, "btn_export_folder"):
+            self.btn_export_folder.configure(text=format_export_folder_button_text(self.config))
+
         curr = self.curriculum_var.get()
         if curr not in self.curricula and self.curricula:
             curr = self.curricula[0]
             self.curriculum_var.set(curr)
         self.on_change_curriculum(curr)
         self._last_data_version = getattr(self.db, "data_version", -1)
+        self._last_synced_term = curr_term
+
+    def _reload_classroom_students_for_term(self) -> None:
+        """Reloads currently loaded classroom students with per-term payment status for the active/selected term."""
+        if not self.classroom_students and not self._loaded_student_codes:
+            return
+        if self._student_source == "system":
+            room = self.system_room_var.get().strip()
+            if room:
+                self.classroom_students = self._call_db_with_term(self.db.get_students, level_filter=room)
+                self._loaded_student_codes = [s.get("student_code", "") for s in self.classroom_students if s.get("student_code")]
+                self.refresh_student_table()
+        elif self._loaded_student_codes:
+            self.classroom_students = self._call_db_with_term(self.db.get_students_by_codes, self._loaded_student_codes)
+            self.refresh_student_table()
+
+    def _on_term_changed(self, _term_value: Optional[str] = None) -> None:
+        """Refreshes loaded classroom students' per-term payment status when the user changes term."""
+        if self.classroom_students:
+            self._reload_classroom_students_for_term()
+
+    def on_config_updated(self):
+        """Immediately refreshes dropdowns, active term selection, and term-scoped student data."""
+        self._refresh_master_options(sync_active_term=True)
+        if self.classroom_students:
+            self._reload_classroom_students_for_term()
+
+    def on_show(self):
+        """Refresh dropdown options, active term, and fee catalog when DB version or active term changed."""
+        if hasattr(self, "btn_export_folder"):
+            self.btn_export_folder.configure(text=format_export_folder_button_text(self.config))
+        current_version = getattr(self.db, "data_version", None)
+        curr_term = str(self.config.get("current_semester") or "").strip() or get_default_term()
+        term_changed = curr_term != getattr(self, "_last_synced_term", "")
+        version_changed = current_version is None or current_version != getattr(self, "_last_data_version", -1)
+        if not version_changed and not term_changed:
+            return
+        self._refresh_master_options(sync_active_term=term_changed)
+        if self.classroom_students:
+            self._reload_classroom_students_for_term()
+
+    def _show_last_batch_banner(self, receipt_no: str, summary_text: str, image_path: Optional[str] = None):
+        clean_no = (receipt_no or "").strip()
+        if not clean_no:
+            return
+        self._last_issued_receipt_no = clean_no
+        self._last_issued_image_path = image_path
+        self.lbl_last_batch.configure(text=summary_text)
+        try:
+            if not self.last_batch_banner.winfo_ismapped():
+                self.last_batch_banner.pack(fill="x", pady=(0, AppTheme.SPACE_SM), after=self._header)
+        except Exception:
+            pass
+
+    def _hide_last_batch_banner(self):
+        try:
+            self.last_batch_banner.pack_forget()
+        except Exception:
+            pass
+
+    def open_last_batch_in_gallery(self) -> bool:
+        """Opens the first receipt from the most recent batch directly in Receipt Gallery."""
+        rcp_no = (self._last_issued_receipt_no or "").strip()
+        if not rcp_no:
+            return False
+        if self.on_open_in_gallery is not None:
+            kwargs: Dict[str, Any] = {}
+            try:
+                sig = inspect.signature(self.on_open_in_gallery)
+                params = sig.parameters
+                has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+                if has_var_kw or "file_path" in params:
+                    kwargs["file_path"] = self._last_issued_image_path
+                if has_var_kw or "auto_generate" in params:
+                    kwargs["auto_generate"] = True
+            except (TypeError, ValueError):
+                kwargs = {"file_path": self._last_issued_image_path, "auto_generate": True}
+            res = self.on_open_in_gallery(rcp_no, **kwargs)
+            return True if res is None else bool(res)
+
+        sync_fn = getattr(receipt_gallery, "sync_receipt_image", None)
+        if sync_fn is not None:
+            try:
+                img_path = sync_fn(self.db, self.config, rcp_no, overwrite=False, raise_on_error=False)
+                if img_path:
+                    self._last_issued_image_path = img_path
+            except Exception:
+                pass
+        if self.on_navigate is not None:
+            self.on_navigate("gallery")
+            return True
+        return bool(self._last_issued_image_path)
 
     # ------------------------------------------------------------------
     # EVENT HANDLERS & LOGIC
     # ------------------------------------------------------------------
     def _on_change_source_mode(self, mode_text: str):
         if "ไฟล์" in mode_text:
-            self.f_system_options.pack_forget()
-            self.f_file_options.pack(fill="x")
+            if self.f_file_options.winfo_manager() != "grid":
+                self.f_file_options.grid(row=0, column=0, sticky="nsew")
+            self.f_file_options.tkraise()
         else:
-            self.f_file_options.pack_forget()
-            self.f_system_options.pack(fill="x")
+            if self.f_system_options.winfo_manager() != "grid":
+                self.f_system_options.grid(row=0, column=0, sticky="nsew")
+            self.f_system_options.tkraise()
 
     def on_change_curriculum(self, curriculum: str):
         """Update fee catalog dropdown options based on selected curriculum."""
@@ -631,6 +851,184 @@ class BatchClassReceiptView(ctk.CTkFrame):
             "line_total": line_tot,
         })
         self.refresh_fee_table()
+
+    def open_multi_fee_picker_modal(self):
+        """Opens a searchable multi-select checklist modal to tick multiple fee items for the classroom."""
+        from ui.view_helpers import create_centered_modal, make_dropdown, make_entry
+
+        modal, close_modal = create_centered_modal(
+            self,
+            "☑️ ติ๊กเลือกรายการค่าธรรมเนียมหลายรายการ (ทั้งห้อง)",
+            760,
+            560,
+        )
+        ctk.CTkFrame(modal, height=4, fg_color=AppTheme.COLOR_PRIMARY_BLUE, corner_radius=0).pack(fill="x", side="top")
+
+        footer = ctk.CTkFrame(modal, fg_color="#F8FAFC", height=56, corner_radius=0)
+        footer.pack(fill="x", side="bottom")
+        footer.pack_propagate(False)
+        ctk.CTkFrame(modal, height=1, fg_color="#E2E8F0", corner_radius=0).pack(fill="x", side="bottom")
+
+        body = ctk.CTkFrame(modal, fg_color="transparent")
+        body.pack(fill="both", expand=True, padx=18, pady=(14, 10))
+
+        top_flt = ctk.CTkFrame(body, fg_color="transparent")
+        top_flt.pack(fill="x", pady=(0, 8))
+
+        curr_var = ctk.StringVar(value=self.curriculum_var.get())
+        curr_vals = ["ทุกหลักสูตร"] + list(self.curricula)
+        ent_q = make_entry(top_flt, height=34, font_size=12, bold=False, placeholder_text="🔍 ค้นหารายการค่าธรรมเนียม...")
+
+        check_vars: Dict[str, ctk.BooleanVar] = {}
+        qty_vars: Dict[str, ctk.StringVar] = {}
+        price_vars: Dict[str, ctk.StringVar] = {}
+        items_by_key: Dict[str, Dict[str, Any]] = {}
+
+        lbl_sum = ctk.CTkLabel(
+            footer,
+            text="เลือก 0 รายการ • ฿0.00/คน",
+            font=(AppTheme.FONT_FAMILY, 13, "bold"),
+            text_color=AppTheme.COLOR_ACCENT,
+        )
+        lbl_sum.pack(side="left", padx=18)
+
+        scroll = ctk.CTkScrollableFrame(body, fg_color="#F8FAFC", corner_radius=AppTheme.RADIUS, border_width=1, border_color=AppTheme.COLOR_BORDER)
+        scroll.pack(fill="both", expand=True)
+
+        def _update_sum():
+            cnt = 0
+            tot = 0.0
+            for k, v in check_vars.items():
+                if v.get() and k in items_by_key:
+                    try:
+                        q = max(0.5, float((qty_vars[k].get() or "1").replace(",", "").strip()))
+                    except ValueError:
+                        q = 1.0
+                    try:
+                        p = max(0.0, float((price_vars[k].get() or "0").replace(",", "").strip()))
+                    except ValueError:
+                        p = float(items_by_key[k].get("default_price", 0.0) or 0.0)
+                    cnt += 1
+                    tot += round(q * p, 2)
+            lbl_sum.configure(text=f"เลือก {cnt} รายการ • ฿{tot:,.2f}/คน")
+
+        def _render(_e=None):
+            for w in scroll.winfo_children():
+                w.destroy()
+            flt = "ALL" if curr_var.get() == "ทุกหลักสูตร" else curr_var.get()
+            q = ent_q.get().strip().lower()
+            cat = self.db.get_fee_catalog(curriculum_filter=flt, active_only=True)
+            items_by_key.clear()
+            visible = []
+            for it in cat:
+                k = f"{it.get('fee_code', '')}::{it['fee_name']}"
+                items_by_key[k] = it
+                if k not in check_vars:
+                    check_vars[k] = ctk.BooleanVar(value=False)
+                if k not in qty_vars:
+                    qty_vars[k] = ctk.StringVar(value="1")
+                if k not in price_vars:
+                    price_vars[k] = ctk.StringVar(value=f"{float(it.get('default_price', 0.0)):.2f}")
+                if q and q not in it["fee_name"].lower() and q not in str(it.get("fee_code", "")).lower():
+                    continue
+                visible.append((k, it))
+            for idx, (k, it) in enumerate(visible):
+                bg = "#FFFFFF" if idx % 2 == 0 else "#F1F5F9"
+                row = ctk.CTkFrame(scroll, fg_color=bg, corner_radius=0, height=36)
+                row.pack(fill="x", pady=1, padx=2)
+                row.pack_propagate(False)
+                ctk.CTkCheckBox(
+                    row,
+                    text=f" {it['fee_name']}",
+                    variable=check_vars[k],
+                    font=(AppTheme.FONT_FAMILY, 12, "bold"),
+                    text_color=AppTheme.COLOR_TEXT,
+                    fg_color=AppTheme.COLOR_PRIMARY_BLUE,
+                    command=_update_sum,
+                ).pack(side="left", fill="x", expand=True, padx=8)
+                e_q = ctk.CTkEntry(row, textvariable=qty_vars[k], width=56, height=26, font=(AppTheme.FONT_FAMILY, 12, "bold"), justify="center")
+                e_q.pack(side="left", padx=4)
+                e_q.bind("<KeyRelease>", lambda _ev: _update_sum())
+                e_p = ctk.CTkEntry(row, textvariable=price_vars[k], width=92, height=26, font=(AppTheme.FONT_FAMILY, 12, "bold"), justify="right")
+                e_p.pack(side="left", padx=(4, 10))
+                e_p.bind("<KeyRelease>", lambda _ev: _update_sum())
+            _update_sum()
+
+        make_dropdown(top_flt, values=curr_vals, variable=curr_var, width=210, height=34, font_size=12, command=lambda _v: _render()).pack(side="left", padx=(0, 8))
+        ent_q.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        ent_q.bind("<KeyRelease>", _render)
+
+        ctk.CTkButton(
+            top_flt,
+            text="☑️ ติ๊กทั้งหมด",
+            width=96,
+            height=34,
+            corner_radius=AppTheme.RADIUS_BTN,
+            fg_color=AppTheme.COLOR_SECONDARY_BG,
+            hover_color=AppTheme.COLOR_SECONDARY_HOVER,
+            text_color=AppTheme.COLOR_SECONDARY_TEXT,
+            font=(AppTheme.FONT_FAMILY, 12, "bold"),
+            command=lambda: ([v.set(True) for k, v in check_vars.items() if k in items_by_key], _update_sum()),
+        ).pack(side="left")
+
+        def _confirm():
+            added = 0
+            for k, it in items_by_key.items():
+                if check_vars.get(k) and check_vars[k].get():
+                    try:
+                        q = max(0.5, float((qty_vars[k].get() or "1").replace(",", "").strip()))
+                    except ValueError:
+                        q = 1.0
+                    try:
+                        p = max(0.0, float((price_vars[k].get() or "0").replace(",", "").strip()))
+                    except ValueError:
+                        p = float(it.get("default_price", 0.0) or 0.0)
+                    self.classroom_fees.append({
+                        "fee_code": it.get("fee_code", "CUSTOM"),
+                        "curriculum_name": it.get("curriculum_name", curr_var.get()),
+                        "item_name": it["fee_name"],
+                        "quantity": q,
+                        "unit_price": p,
+                        "discount": 0.0,
+                        "line_total": round(q * p, 2),
+                    })
+                    added += 1
+            if added:
+                self.refresh_fee_table()
+            close_modal()
+
+        ctk.CTkButton(
+            footer,
+            text="➕ เพิ่มรายการที่ติ๊กทั้งหมด",
+            width=195,
+            height=36,
+            corner_radius=AppTheme.RADIUS_BTN,
+            fg_color=AppTheme.COLOR_PRIMARY_BLUE,
+            hover_color=AppTheme.COLOR_PRIMARY_BLUE_HOVER,
+            text_color="#FFFFFF",
+            font=(AppTheme.FONT_FAMILY, 13, "bold"),
+            command=_confirm,
+        ).pack(side="right", padx=(8, 18), pady=10)
+
+        ctk.CTkButton(
+            footer,
+            text="ยกเลิก",
+            width=86,
+            height=36,
+            corner_radius=AppTheme.RADIUS_BTN,
+            fg_color="#FFFFFF",
+            hover_color="#F1F5F9",
+            border_width=1,
+            border_color="#CBD5E1",
+            text_color="#475569",
+            font=(AppTheme.FONT_FAMILY, 13, "bold"),
+            command=close_modal,
+        ).pack(side="right", pady=10)
+
+        _render()
+        modal.check_vars = check_vars
+        modal.confirm = _confirm
+        return modal
 
     def load_preset_curriculum_fees(self):
         """Load all active fee items in the selected curriculum into the classroom package."""
@@ -703,6 +1101,15 @@ class BatchClassReceiptView(ctk.CTkFrame):
             self.ent_filepath.insert(0, file_path)
 
     def load_students_from_file(self, show_prompt: bool = True):
+        role = getattr(self.session, "role", "") if self.session is not None else ""
+        if not SecurityManager.has_permission(role, "students.manage"):
+            if show_prompt:
+                messagebox.showwarning(
+                    "ไม่มีสิทธิ์นำเข้าข้อมูล",
+                    "สิทธิ์ผู้ใช้งานปัจจุบันของคุณไม่สามารถนำเข้ารายชื่อนักศึกษาได้ (โหมดตรวจสอบอ่านอย่างเดียว)",
+                    parent=self.winfo_toplevel(),
+                )
+            return
         path = self.ent_filepath.get().strip()
         if not path or not os.path.exists(path):
             if show_prompt:
@@ -724,7 +1131,9 @@ class BatchClassReceiptView(ctk.CTkFrame):
                     messagebox.showwarning("ไม่พบรายชื่อ", "ไม่พบข้อมูลรายชื่อนักศึกษาในไฟล์ที่เลือก", parent=self.winfo_toplevel())
                 return
 
-            self.classroom_students = self.db.get_students_by_codes(codes)
+            self.classroom_students = self._call_db_with_term(self.db.get_students_by_codes, codes)
+            self._student_source = "file"
+            self._loaded_student_codes = list(codes)
             self.refresh_student_table()
             if show_prompt:
                 messagebox.showinfo(
@@ -738,15 +1147,19 @@ class BatchClassReceiptView(ctk.CTkFrame):
 
     def load_students_from_system(self):
         room = self.system_room_var.get().strip()
-        students = self.db.get_students(level_filter=room)
+        students = self._call_db_with_term(self.db.get_students, level_filter=room)
         if not students:
             messagebox.showwarning("ไม่มีรายชื่อในห้องนี้", f"ไม่พบรายชื่อนักศึกษาในห้อง '{room}' ในระบบ", parent=self.winfo_toplevel())
             return
         self.classroom_students = students
+        self._student_source = "system"
+        self._loaded_student_codes = [s.get("student_code", "") for s in students if s.get("student_code")]
         self.refresh_student_table()
 
     def clear_students(self):
         self.classroom_students.clear()
+        self._student_source = None
+        self._loaded_student_codes = []
         self.refresh_student_table()
 
     def refresh_student_table(self):
@@ -759,6 +1172,7 @@ class BatchClassReceiptView(ctk.CTkFrame):
                     s.get("full_name", ""),
                     s.get("class_group", "") or s.get("education_level", "ปวช.1"),
                     s.get("major", "") or s.get("faculty", ""),
+                    self._format_student_term_status(s),
                 ],
                 s.get("student_code", ""),
             ))
@@ -792,6 +1206,14 @@ class BatchClassReceiptView(ctk.CTkFrame):
 
     def issue_batch_classroom_receipts(self):
         """Atomically issue identical receipts for the whole classroom and generate documents."""
+        role = getattr(self.session, "role", "") if self.session is not None else ""
+        if not SecurityManager.has_permission(role, "students.pay"):
+            messagebox.showwarning(
+                "ไม่มีสิทธิ์ออกใบเสร็จ",
+                "สิทธิ์ผู้ใช้งานปัจจุบันของคุณไม่สามารถออกใบเสร็จรับเงินยกห้องได้ (โหมดตรวจสอบอ่านอย่างเดียว)",
+                parent=self.winfo_toplevel(),
+            )
+            return
         if not self.classroom_students:
             messagebox.showwarning("แจ้งเตือน", "กรุณานำเข้าหรือเลือกรายชื่อนักศึกษาในห้องก่อนครับ (ขั้นตอนที่ 1)", parent=self.winfo_toplevel())
             return
@@ -837,9 +1259,11 @@ class BatchClassReceiptView(ctk.CTkFrame):
 
         self.config["default_export_folder"] = os.path.dirname(save_path)
         save_config(self.config)
+        if hasattr(self, "btn_export_folder"):
+            self.btn_export_folder.configure(text=format_export_folder_button_text(self.config))
 
         try:
-            chosen_term = self.term_var.get().strip() or "1/2569"
+            chosen_term = self._get_selected_term()
             if chosen_term not in self.db.get_options("TERM"):
                 try:
                     self.db.add_option("TERM", chosen_term, actor=self.session.username, role=self.session.role)
@@ -901,6 +1325,27 @@ class BatchClassReceiptView(ctk.CTkFrame):
             self.config["receipt_prefix"] = used_pfx
             self.config["receipt_no_start"] = next_num
             save_config(self.config)
+
+            # Auto-generate gallery PNGs for every issued receipt (non-fatal)
+            first_img_path = None
+            batch_sync_fn = getattr(receipt_gallery, "sync_batch_receipt_images", None)
+            if batch_sync_fn is not None:
+                try:
+                    sync_res = batch_sync_fn(self.db, self.config, issued_list, overwrite=False)
+                    if isinstance(sync_res, dict):
+                        paths = sync_res.get("paths")
+                        if isinstance(paths, dict):
+                            first_img_path = paths.get(first_no) or next(iter(paths.values()), None)
+                        elif isinstance(paths, (list, tuple)) and paths:
+                            first_img_path = paths[0]
+                except Exception:
+                    pass
+            self._show_last_batch_banner(
+                first_no,
+                f"✅ บันทึกภาพใบเสร็จทั้งห้องเข้าคลังภาพแล้ว ({len(issued_list)} ฉบับ: {first_no} – {last_no})",
+                image_path=first_img_path,
+            )
+            self._reload_classroom_students_for_term()
 
             open_ok = open_document_file(save_path, parent=self.winfo_toplevel())
 

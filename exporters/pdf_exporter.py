@@ -5,12 +5,22 @@ from typing import Any, Dict, List
 from core.config import (
     format_receipt_date_thai,
     get_base_dir,
+    get_current_buddhist_year,
+    get_default_term,
     get_garuda_emblem_path,
     load_config,
     normalize_template_style,
     thai_baht_text,
 )
-from exporters.base import BaseFinanceExporter, safe_float, safe_int, safe_str
+from exporters.base import (
+    BaseFinanceExporter,
+    clean_signer_name as _clean_signer_name,
+    extract_common_receipt_fields,
+    resolve_faculty_and_major as _resolve_faculty_and_major,
+    safe_float,
+    safe_int,
+    safe_str,
+)
 
 try:
     from fpdf import FPDF
@@ -56,26 +66,6 @@ def _setup_thai_sarabun_fonts(pdf) -> tuple[str, bool]:
         except Exception:
             pass
     return "Helvetica", False
-
-
-def _clean_signer_name(raw_name: str) -> str:
-    cleaned = re.sub(r"\s*\(.*?\)\s*$", "", str(raw_name or "").strip())
-    return cleaned or "เจ้าหน้าที่การเงิน"
-
-
-def _resolve_faculty_and_major(data: Dict[str, Any]) -> tuple[str, str]:
-    faculty = (
-        data.get("faculty")
-        or data.get("snapshot_department")
-        or data.get("snapshot_faculty")
-        or "พาณิชยกรรม/บริหารธุรกิจ"
-    )
-    major = (
-        data.get("major")
-        or data.get("snapshot_major")
-        or "เทคโนโลยีธุรกิจดิจิทัล"
-    )
-    return str(faculty).strip() or "-", str(major).strip() or "-"
 
 
 class PdfReceiptExporter(BaseFinanceExporter):
@@ -171,17 +161,18 @@ class PdfReceiptExporter(BaseFinanceExporter):
         sz_body = 15.5 if is_sarabun else 11
         sz_tbl_hdr = 16 if is_sarabun else 11.5
 
-        college = (self.college_name or meta.get("college_name", "วิทยาลัยอาชีวศึกษาสุพรรณบุรี")).strip()
-        rcp_no = str(data.get("receipt_no", data.get("tx_code", "-"))).strip()
-        raw_date = data.get("receipt_date", data.get("tx_date", ""))
-        rcp_date_th = format_receipt_date_thai(raw_date)
-        term_code = str(data.get("term_code", meta.get("current_semester", "2/2569"))).strip()
-        stu_name = str(data.get("full_name", data.get("snapshot_student_name", "-"))).strip()
-        stu_code = str(data.get("student_code", "-")).strip()
-        cls_grp = str(data.get("class_group", data.get("snapshot_class_group", data.get("education_level", "ปวช.1")))).strip()
-        faculty_name, major_name = _resolve_faculty_and_major(data)
-        position = (data.get("cashier_position") or meta.get("cashier_position", "ครู")).strip()
-        raw_status = str(data.get("receipt_status", data.get("status", "ISSUED"))).upper()
+        info = extract_common_receipt_fields(data, meta, self.college_name)
+        college = info["college"]
+        rcp_no = info["rcp_no"]
+        rcp_date_th = info["rcp_date_th"]
+        term_code = info["term_code"]
+        stu_name = info["stu_name"]
+        stu_code = info["stu_code"]
+        cls_grp = info["cls_grp"]
+        faculty_name = info["faculty_name"]
+        major_name = info["major_name"]
+        position = info["position"]
+        raw_status = info["raw_status"]
 
         # 1. Center Top High-Resolution Garuda Emblem
         garuda_path = get_garuda_emblem_path()
@@ -374,14 +365,14 @@ class PdfReceiptExporter(BaseFinanceExporter):
         stu_name = str(data.get("full_name", "นางสาวปรันดา เจียศิริพันธ์")).strip()
         cls_grp = str(data.get("class_group", "ปวช. 1/2")).strip()
         edu_lvl = str(data.get("education_level", "ปวช.1")).strip()
-        fiscal_yr = str(data.get("fiscal_year", meta.get("fiscal_year", "2569"))).strip()
+        fiscal_yr = safe_str(data.get("fiscal_year") or meta.get("fiscal_year") or get_current_buddhist_year())
         major_name = str(data.get("major", "เทคโนโลยีธุรกิจดิจิทัล")).strip()
         subject_type = str(data.get("subject_type", "อุตสาหกรรมดิจิทัลและเทคโนโลยีสารสนเทศ")).strip()
         career_group = str(data.get("career_group", "ธุรกิจดิจิทัลและพาณิชย์อิเล็กทรอนิกส์")).strip()
         bank_acc = str(data.get("bank_account", "747-6-00234-2")).strip()
         bank_code = str(data.get("bank_code", "80215")).strip()
-        ontime_dates = str(data.get("ontime_dates", "12-16 ตุลาคม 2569")).strip()
-        late_dates = str(data.get("late_dates", "19-21 ตุลาคม 2569")).strip()
+        ontime_dates = safe_str(data.get("ontime_dates") or f"12-16 ตุลาคม {fiscal_yr}")
+        late_dates = safe_str(data.get("late_dates") or f"19-21 ตุลาคม {fiscal_yr}")
 
         pdf.set_text_color(0, 0, 0)
         pdf.set_draw_color(0, 0, 0)
@@ -619,17 +610,18 @@ class PdfReceiptExporter(BaseFinanceExporter):
         sz_body = 15.5 if is_sarabun else 11
         sz_tbl_hdr = 16 if is_sarabun else 11.5
 
-        college = (self.college_name or meta.get("college_name", "วิทยาลัยอาชีวศึกษาสุพรรณบุรี")).strip()
-        rcp_no = str(data.get("receipt_no", data.get("tx_code", "-"))).strip()
-        raw_date = data.get("receipt_date", data.get("tx_date", ""))
-        rcp_date_th = format_receipt_date_thai(raw_date)
-        term_code = str(data.get("term_code", meta.get("current_semester", "2/2569"))).strip()
-        stu_name = str(data.get("full_name", data.get("snapshot_student_name", "-"))).strip()
-        stu_code = str(data.get("student_code", "-")).strip()
-        cls_grp = str(data.get("class_group", data.get("snapshot_class_group", data.get("education_level", "ปวช.1")))).strip()
-        faculty_name, major_name = _resolve_faculty_and_major(data)
-        position = (data.get("cashier_position") or meta.get("cashier_position", "ครู")).strip()
-        raw_status = str(data.get("receipt_status", data.get("status", "ISSUED"))).upper()
+        info = extract_common_receipt_fields(data, meta, self.college_name)
+        college = info["college"]
+        rcp_no = info["rcp_no"]
+        rcp_date_th = info["rcp_date_th"]
+        term_code = info["term_code"]
+        stu_name = info["stu_name"]
+        stu_code = info["stu_code"]
+        cls_grp = info["cls_grp"]
+        faculty_name = info["faculty_name"]
+        major_name = info["major_name"]
+        position = info["position"]
+        raw_status = info["raw_status"]
 
         # Top Executive Accent Bar
         pdf.set_fill_color(15, 23, 42)
@@ -944,14 +936,14 @@ class PdfReceiptExporter(BaseFinanceExporter):
         cls_grp = str(data.get("class_group") or stu_dict.get("class_group") or "ปวช. 1/2").strip()
         if cls_grp == "ปวช.1" and stu_code == "69219100049":
             cls_grp = "ปวช. 1/2"
-        fiscal_yr = str(data.get("fiscal_year") or meta.get("fiscal_year", "2569")).strip()
+        fiscal_yr = safe_str(data.get("fiscal_year") or meta.get("fiscal_year") or get_current_buddhist_year())
         major_name = str(data.get("major") or stu_dict.get("major") or "เทคโนโลยีธุรกิจดิจิทัล").strip()
         subject_type = str(data.get("subject_type", "อุตสาหกรรมดิจิทัลและเทคโนโลยีสารสนเทศ")).strip()
         career_group = str(data.get("career_group", "ธุรกิจดิจิทัลและพาณิชย์อิเล็กทรอนิกส์")).strip()
         bank_acc = str(data.get("bank_account", "747-6-00234-2")).strip()
         bank_code = str(data.get("bank_code", "80215")).strip()
-        ontime_dates = str(data.get("ontime_dates", "12-16 ตุลาคม 2569")).strip()
-        late_dates = str(data.get("late_dates", "19-21 ตุลาคม 2569")).strip()
+        ontime_dates = safe_str(data.get("ontime_dates") or f"12-16 ตุลาคม {fiscal_yr}")
+        late_dates = safe_str(data.get("late_dates") or f"19-21 ตุลาคม {fiscal_yr}")
 
         # 1. Top Left Card: Krungthai Bank Info (x=15..101, y=10..50.5)
         pdf.set_fill_color(248, 250, 252)

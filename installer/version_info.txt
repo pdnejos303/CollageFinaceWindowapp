@@ -1,0 +1,38 @@
+# UTF-8
+#
+# Windows Version Resource TEMPLATE for PyInstaller (SPVC_Smart_Receipt.exe).
+# Do NOT edit versions here: installer/CollegeFinanceGodApp.spec renders this file
+# (replacing @VERSION@ and @VERSION_TUPLE@) from the single version passed by
+# installer/build.ps1 (-Version) via the SPVC_VERSION environment variable.
+VSVersionInfo(
+  ffi=FixedFileInfo(
+    filevers=(@VERSION_TUPLE@),
+    prodvers=(@VERSION_TUPLE@),
+    mask=0x3f,
+    flags=0x0,
+    OS=0x40004,
+    fileType=0x1,
+    subtype=0x0,
+    date=(0, 0)
+  ),
+  kids=[
+    StringFileInfo(
+      [
+        StringTable(
+          '040904B0',
+          [
+            StringStruct('CompanyName', 'Suphanburi Vocational College (SPVC)'),
+            StringStruct('FileDescription', 'SPVC Smart Receipt Desktop System'),
+            StringStruct('FileVersion', '@VERSION@.0'),
+            StringStruct('InternalName', 'SPVC_Smart_Receipt'),
+            StringStruct('LegalCopyright', 'Copyright (c) 2026 Suphanburi Vocational College (SPVC)'),
+            StringStruct('OriginalFilename', 'SPVC_Smart_Receipt.exe'),
+            StringStruct('ProductName', 'SPVC Smart Receipt Desktop System'),
+            StringStruct('ProductVersion', '@VERSION@.0'),
+          ]
+        )
+      ]
+    ),
+    VarFileInfo([VarStruct('Translation', [1033, 1200])])
+  ]
+)

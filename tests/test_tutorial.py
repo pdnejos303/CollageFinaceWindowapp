@@ -192,6 +192,25 @@ class TestTutorialWelcomeDialog(BaseTutorialTestCase):
 
         self.assertEqual(errors, [], f"Unexpected Tk callback errors: {errors}")
 
+    def test_welcome_dialog_does_not_grab_when_parent_unviewable_and_releases_on_destroy(self):
+        hidden_parent = ctk.CTkToplevel(self.root)
+        hidden_parent.withdraw()
+        hidden_parent.update_idletasks()
+        try:
+            dlg = TutorialWelcomeDialog(
+                parent=hidden_parent,
+                on_start=lambda: None,
+                config={"tutorial_completed": False},
+            )
+            self.assertIsNone(self.root.grab_current())
+            dlg.destroy()
+            self.assertIsNone(self.root.grab_current())
+        finally:
+            try:
+                hidden_parent.destroy()
+            except Exception:
+                pass
+
 
 class TestInteractiveTutorialManager(BaseTutorialTestCase):
     def _sample_steps(self):
@@ -305,6 +324,39 @@ class TestInteractiveTutorialManager(BaseTutorialTestCase):
 
         self.assertEqual(errors, [], f"Unexpected Tk callback errors: {errors}")
 
+    def test_overlay_escape_key_dismisses_tutorial_and_scrim(self):
+        host = ctk.CTkToplevel(self.root)
+        host.attributes("-alpha", 0.0)
+        host.deiconify()
+        host.geometry("900x600+40+40")
+        host.update()
+        host.focus_force()
+
+        cfg = {"tutorial_completed": False}
+        mgr = InteractiveTutorialManager(
+            root=host,
+            config=cfg,
+            steps=self._sample_steps(),
+        )
+        try:
+            self.assertTrue(mgr.start())
+            scrim_ref = mgr.overlay._scrim
+            host.focus_force()
+            host.update()
+            host.event_generate("<Escape>")
+            host.update_idletasks()
+            self.assertFalse(mgr.is_active)
+            self.assertIsNone(mgr.overlay)
+            if scrim_ref is not None:
+                self.assertFalse(scrim_ref.winfo_exists())
+        finally:
+            if mgr.is_active:
+                mgr.stop()
+            try:
+                host.destroy()
+            except Exception:
+                pass
+
     def test_spotlight_dim_panels_ring_fonts_anchoring_and_click_anywhere(self):
         host = ctk.CTkToplevel(self.root)
         host.deiconify()
@@ -343,28 +395,43 @@ class TestInteractiveTutorialManager(BaseTutorialTestCase):
                 self.assertTrue(any(p.winfo_manager() == "place" for p in overlay._dim_panels))
                 self.assertTrue(all(b.winfo_manager() == "place" for b in overlay._highlight_bars))
 
-            # 2. Larger readable font sizes & click-anywhere hint
-            self.assertGreaterEqual(overlay.lbl_title.cget("font")[1], 18)
-            self.assertGreaterEqual(overlay.lbl_description.cget("font")[1], 15)
-            self.assertGreaterEqual(overlay.lbl_tips.cget("font")[1], 13)
+            # 2. Dark fog backdrop & large high-contrast white text, spread-out layout
+            self.assertGreaterEqual(overlay.SCRIM_ALPHA, 0.80)
+            self.assertEqual(overlay.cget("fg_color"), overlay.FOG_BG)
+            self.assertEqual(overlay.lbl_title.cget("text_color"), overlay.TEXT_WHITE)
+            self.assertEqual(overlay.lbl_description.cget("text_color"), overlay.TEXT_SOFT_WHITE)
+            self.assertGreaterEqual(overlay.lbl_title.cget("font")[1], 22)
+            self.assertGreaterEqual(overlay.lbl_description.cget("font")[1], 16)
+            self.assertGreaterEqual(overlay.lbl_tips.cget("font")[1], 15)
+            self.assertGreaterEqual(overlay.CARD_WIDTH, 720)
+            self.assertGreaterEqual(overlay.lbl_title.cget("wraplength"), 600)
             self.assertIn("คลิกที่ใดก็ได้เพื่อไปต่อ", overlay.lbl_click_hint.cget("text"))
 
-            # 3. Card sits in consistent bottom-right home when target does not overlap it
+            # 3. Overlay sits in consistent bottom-right home when target does not overlap it
             host.update_idletasks()
             card_x = overlay.winfo_x()
             card_y = overlay.winfo_y()
-            self.assertGreaterEqual(card_x, 650, f"Expected card in bottom-right home, got x={card_x}")
-            self.assertGreaterEqual(card_y, 280, f"Expected card in bottom-right home, got y={card_y}")
-            self.assertEqual(overlay.winfo_width(), overlay.CARD_WIDTH)
+            expected_w = (
+                round(overlay._apply_widget_scaling(overlay.CARD_WIDTH))
+                if hasattr(overlay, "_apply_widget_scaling")
+                else overlay.CARD_WIDTH
+            )
+            self.assertGreaterEqual(card_x, 276, f"Expected overlay clear of sidebar, got x={card_x}")
+            self.assertGreaterEqual(card_y, 200, f"Expected overlay in bottom-right home, got y={card_y}")
+            self.assertAlmostEqual(overlay.winfo_width(), expected_w, delta=2)
 
-            # Small target in bottom-right -> card moves cleanly to top-right (never sidebar)
-            br_x, br_y = overlay._compute_card_position(1200, 800, 480, 380, (700, 450, 350, 220))
-            self.assertGreaterEqual(br_x, 650)
+            # Small target in bottom-right -> overlay moves cleanly to top-right (never sidebar)
+            br_x, br_y = overlay._compute_card_position(
+                1200, 800, overlay.CARD_WIDTH, 380, (700, 450, 350, 220)
+            )
+            self.assertGreaterEqual(br_x, 276)
             self.assertLessEqual(br_y, 100)
 
-            # Large workspace target -> card stays in bottom-right home (never (16, 16))
-            lg_x, lg_y = overlay._compute_card_position(1280, 800, 480, 400, (264, 165, 985, 635))
-            self.assertEqual((lg_x, lg_y), (1280 - 480 - 28, 800 - 400 - 28))
+            # Large workspace target -> overlay stays in bottom-right home (never (16, 16))
+            lg_x, lg_y = overlay._compute_card_position(
+                1280, 800, overlay.CARD_WIDTH, 400, (264, 165, 985, 635)
+            )
+            self.assertEqual((lg_x, lg_y), (1280 - overlay.CARD_WIDTH - 28, 800 - 400 - 28))
 
             # 4. Clicking dimmed scrim advances to next step; prev button does not double-fire
             host.update()
@@ -399,6 +466,116 @@ class TestInteractiveTutorialManager(BaseTutorialTestCase):
                 host.destroy()
             except Exception:
                 pass
+
+
+    def test_preload_sequence_hides_before_navigation_and_waits_for_ready(self):
+        events = []
+        cfg = {"tutorial_completed": False}
+        mgr = InteractiveTutorialManager(
+            root=self.root,
+            navigate_callback=lambda key: events.append(("navigate", key)),
+            page_ready_callback=lambda: events.append(("ready",)),
+            config=cfg,
+            steps=self._sample_steps(),
+        )
+        orig_overlay_cls = TutorialOverlay
+        with patch("ui.tutorial_overlay.TutorialOverlay", wraps=orig_overlay_cls) as mock_cls:
+            self.assertTrue(mgr.start())
+            self.assertTrue(mock_cls.called)
+
+        # Verify step 0 called navigate then ready before finishing start
+        self.assertEqual(events[:2], [("navigate", "dashboard"), ("ready",)])
+
+        # Instrument overlay methods for step transition to pos
+        overlay = mgr.overlay
+        orig_begin = overlay.begin_transition
+        orig_show = overlay.show_step
+
+        def wrapped_begin():
+            events.append(("begin_transition",))
+            return orig_begin()
+
+        def wrapped_show(*args, **kwargs):
+            events.append(("show_step", kwargs.get("step").step_id))
+            return orig_show(*args, **kwargs)
+
+        overlay.begin_transition = wrapped_begin
+        overlay.show_step = wrapped_show
+
+        events.clear()
+        mgr.go_to_step(2)  # switches from dashboard -> pos
+        self.assertEqual(
+            events,
+            [
+                ("begin_transition",),
+                ("navigate", "pos"),
+                ("ready",),
+                ("show_step", "step3"),
+            ],
+        )
+        mgr.stop()
+
+    def test_rapid_and_reentrant_stepping_cancels_stale_jobs_and_lands_on_latest_step(self):
+        events = []
+        cfg = {"tutorial_completed": False}
+        mgr = InteractiveTutorialManager(
+            root=self.root,
+            navigate_callback=lambda key: events.append(("navigate", key)),
+            page_ready_callback=lambda: events.append(("ready",)),
+            config=cfg,
+            steps=self._sample_steps(),
+        )
+        self.assertTrue(mgr.start())
+        overlay = mgr.overlay
+        self.assertIsNotNone(overlay)
+
+        # Schedule synthetic pending timers on both manager and overlay to verify cancellation
+        stale_fired = []
+        mgr_job = self.root.after(50, lambda: stale_fired.append("mgr"))
+        ov_job = overlay.after(50, lambda: stale_fired.append("overlay"))
+        mgr._pending_after_ids.append(mgr_job)
+        overlay._pending_after_ids.append(ov_job)
+
+        # Simulate a re-entrant step jump triggered mid-navigation (e.g. rapid click during switch)
+        orig_nav = mgr.navigate_callback
+
+        def reentrant_nav(key):
+            orig_nav(key)
+            if key == "dashboard":
+                # Rapidly jump to step 2 (pos) while step 0/1 navigation is in flight
+                mgr.go_to_step(2)
+
+        mgr.navigate_callback = reentrant_nav
+        events.clear()
+        mgr._last_page_key = "pos"
+        mgr.go_to_step(0)
+
+        # Must settle on step 2 (pos), not stale step 0 (dashboard)
+        self.assertEqual(mgr.current_index, 2)
+        self.assertEqual(mgr.current_step.step_id, "step3")
+        self.assertEqual(overlay.lbl_title.cget("text"), "หัวข้อ 3")
+        self.assertEqual(mgr._pending_after_ids, [])
+        self.assertEqual(overlay._pending_after_ids, [])
+
+        self.root.update()
+        self.assertEqual(stale_fired, [])
+        mgr.stop()
+
+    def test_flush_ui_rendering_flushes_deferred_card_batches(self):
+        from ui.tutorial_overlay import flush_ui_rendering
+
+        frame = ctk.CTkFrame(self.root, width=200, height=120)
+        frame.pack()
+        rendered = []
+        frame._pending_cards = ["a", "b"]
+        frame._card_after_id = frame.after(500, lambda: rendered.append("late"))
+        frame._render_card_batch = lambda: rendered.append(frame._pending_cards.pop(0))
+
+        flush_ui_rendering(frame)
+        self.assertEqual(rendered, ["a", "b"])
+        self.assertEqual(frame._pending_cards, [])
+        self.assertIsNone(frame._card_after_id)
+        frame.destroy()
 
 
 class TestMainWindowTutorialIntegration(BaseTutorialTestCase):
@@ -439,6 +616,7 @@ class TestMainWindowTutorialIntegration(BaseTutorialTestCase):
             self.assertTrue(started)
             self.assertIsNotNone(main.tutorial_manager)
             self.assertTrue(main.tutorial_manager.is_active)
+            self.assertEqual(main.tutorial_manager.page_ready_callback, main.ensure_page_ready)
             self.assertEqual(main.current_tab_key, "dashboard")
 
             # Advance until we reach POS page
@@ -564,8 +742,13 @@ class TestMainWindowTutorialIntegration(BaseTutorialTestCase):
                 self.assertTrue(main.start_tutorial())
                 mgr = main.tutorial_manager
                 overlay = mgr.overlay
-                self.assertEqual(len(mgr.steps), 10)
+                self.assertEqual(len(mgr.steps), len(TUTORIAL_STEPS))
 
+                expected_w = (
+                    round(overlay._apply_widget_scaling(overlay.CARD_WIDTH))
+                    if hasattr(overlay, "_apply_widget_scaling")
+                    else overlay.CARD_WIDTH
+                )
                 xs = []
                 widths = []
                 for idx, step in enumerate(mgr.steps):
@@ -578,7 +761,7 @@ class TestMainWindowTutorialIntegration(BaseTutorialTestCase):
                     self.assertGreaterEqual(
                         x, 276, f"Step {step.step_id} placed card over sidebar at x={x}"
                     )
-                    self.assertEqual(w, overlay.CARD_WIDTH)
+                    self.assertAlmostEqual(w, expected_w, delta=2)
                     if step.step_id == "dashboard_analytics":
                         target = main._resolve_tutorial_widget(step)
                         box = overlay._get_spotlight_box(target)
@@ -588,7 +771,7 @@ class TestMainWindowTutorialIntegration(BaseTutorialTestCase):
                         )
 
                 self.assertTrue(all(x == xs[0] for x in xs), f"Card x jumped across steps: {xs}")
-                self.assertTrue(all(w == overlay.CARD_WIDTH for w in widths))
+                self.assertTrue(all(abs(w - expected_w) <= 2 for w in widths), f"Unexpected widths: {widths} vs {expected_w}")
                 mgr.stop()
         finally:
             try:

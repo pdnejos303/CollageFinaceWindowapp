@@ -1,0 +1,86 @@
+# SPVC Modular Starter Config (PWS / report) — Progressive Disclosure & Strict Zero-Vision
+# ZERO-VISION: NEVER call read_file on .pdf/.png/.jpg; use validate_spvc_docx.py --pdf & inspect_source_data.py.
+settings:
+  document_mode: "report"
+  font_name: "TH Sarabun New"
+  front_matter_page_numbers: "thaiLetters"
+  table_prefix: "ตารางที่"
+  table_border_style: "academic_double"
+  bibliography_alignment: "left"
+  heading_style: "numbered"
+  include_approval_page: true
+  include_english_abstract: true
+  include_acknowledgement: true
+  include_toc: true
+  include_list_of_tables: true
+  include_list_of_figures: true
+  allow_landscape: false
+
+metadata:
+  college_name_th: "วิทยาลัยอาชีวศึกษาสุพรรณบุรี"
+  college_name_en: "Suphanburi Vocational College"
+  office_th: "สำนักงานคณะกรรมการการอาชีวศึกษา กระทรวงศึกษาธิการ"
+  logo_path: ""
+  document_type_th: "รายงานโครงงานพัฒนาสมรรถนะวิชาชีพ"
+  project_title_th: "ระบบบันทึกและตรวจสอบเอกสารงานทะเบียนต้นแบบ"
+  project_title_en: "Prototype Registration Document Recording and Verification System"
+  level_th: "ประกาศนียบัตรวิชาชีพชั้นสูง (ปวส.)"
+  department_th: "สาขาวิชาเทคโนโลยีสารสนเทศ"
+  course_code_th: "30901-8501 โครงงาน"
+  semester_th: "ภาคเรียนที่ 2"
+  academic_year_th: "2569"
+  academic_year_en: "2026"
+  authors:
+    - name_th: "[กรอกข้อมูลจริง: นายสมชาย ตัวอย่าง]"
+      name_en: "[Fill: Mr. Somchai Example]"
+      student_id: "[กรอกข้อมูลจริง: 67309010001]"
+      role: "ผู้จัดทำ"
+      bio:
+        photo_path: ""
+        birth_date: "[กรอกข้อมูลจริง: 1 ม.ค. 2548]"
+        address: "[กรอกข้อมูลจริง: จ.สุพรรณบุรี]"
+        education: ["ปวส. เทคโนโลยีสารสนเทศ วิทยาลัยอาชีวศึกษาสุพรรณบุรี (2569)"]
+        contact: "[กรอกข้อมูลจริง: example@spvc.ac.th]"
+  advisors:
+    - {role: "ครูที่ปรึกษาโครงงาน", name: "[กรอกข้อมูลจริง: อาจารย์ที่ปรึกษาโครงงาน]"}
+  approval:
+    committee:
+      - {role: "ประธานกรรมการ", name: "[กรอกข้อมูลจริง: ประธานกรรมการ]"}
+      - {role: "กรรมการ", name: "[กรอกข้อมูลจริง: กรรมการ]"}
+      - {role: "กรรมการและเลขานุการ", name: "[กรอกข้อมูลจริง: กรรมการและเลขานุการ]"}
+    department_head: {role: "หัวหน้าแผนกวิชา", name: "[กรอกข้อมูลจริง: หัวหน้าแผนกวิชา]"}
+    director: {role: "ผู้อำนวยการสถานศึกษา", name: "[กรอกข้อมูลจริง: ผู้อำนวยการ]"}
+    approval_date_th: "[กรอกข้อมูลจริง: วันที่ ... กุมภาพันธ์ พ.ศ. 2569]"
+
+abstract_th:
+  paragraphs:
+    - "โครงงานฉบับนี้มีวัตถุประสงค์เพื่อออกแบบและพัฒนาระบบบันทึกและตรวจสอบเอกสารงานทะเบียนต้นแบบ และทดสอบประสิทธิภาพพร้อมประเมินความพึงพอใจของผู้ใช้งานจำนวน [กรอกข้อมูลจริง: N] คน ผลการทดสอบระบบอัตโนมัติผ่านครบทุกกรณีทดสอบ"
+  keywords: ["ระบบบันทึกเอกสาร", "โครงงานพัฒนาสมรรถนะวิชาชีพ", "ฐานข้อมูล"]
+
+abstract_en:
+  paragraphs:
+    - "This vocational project aims to design and develop a prototype registration document recording and verification system, and evaluate its performance and user satisfaction with [Fill: N] respondents. Automated test suites passed 100% of test cases."
+  keywords: ["Document Recording System", "Vocational Project", "Database"]
+
+acknowledgement:
+  paragraphs:
+    - "ขอขอบพระคุณครูที่ปรึกษาโครงงาน คณะกรรมการสอบ และผู้เกี่ยวข้องทุกท่านที่ให้คำแนะนำและสนับสนุนจนโครงงานสำเร็จลุล่วง"
+  sign_off: "ผู้จัดทำ"
+
+chapters_dir: "chapters"
+
+bibliography:
+  auto_sort: true
+  thai:
+    - {author: "คณะกรรมการการอาชีวศึกษา, สำนักงาน.", title: "คู่มือการจัดโครงงานพัฒนาสมรรถนะวิชาชีพ.", rest: "[ออนไลน์]. สืบค้นเมื่อ 15 กุมภาพันธ์ 2569, จาก https://www.vec.go.th"}
+    - {author: "บุญชม ศรีสะอาด.", title: "การวิจัยเบื้องต้น.", rest: "พิมพ์ครั้งที่ 10. กรุงเทพฯ : สุวีริยาสาส์น, 2560."}
+  english:
+    - {author: "Sommerville, Ian.", title: "Software Engineering.", rest: "10th ed. Boston : Pearson, 2016."}
+
+appendices:
+  - label: "ภาคผนวก ก"
+    title: "สรุปโครงสร้างข้อมูลและตัวอย่างแบบสอบถาม"
+    blocks:
+      - {type: "paragraph", text: "ตารางหลักประกอบด้วย documents, users และ audit_logs แบบประเมินใช้เครื่องหมายถูก (/) ในช่องระดับคะแนน 5-1"}
+
+author_biography_title: "ประวัติผู้จัดทำ"

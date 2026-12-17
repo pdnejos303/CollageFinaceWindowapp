@@ -1,0 +1,47 @@
+========================================================================
+[TEMPLATE FOR ORGANISATIONAL REVIEW - PLEASE REVIEW BEFORE OFFICIAL DEPLOYMENT]
+========================================================================
+
+INTERNAL-USE SOFTWARE LICENSE AND TERMS OF USE
+Software: SPVC Smart Receipt Desktop System (Version 2.0.0)
+Organisation: Finance & Accounting Division, Suphanburi Vocational College (SPVC)
+
+IMPORTANT NOTICE: This document is provided as a standard internal-use software terms
+template for the college/department. It should be reviewed and adapted by the
+organisation's administration or legal/compliance office to ensure alignment with
+applicable institutional and government regulations.
+
+1. Scope of Internal Use
+The "SPVC Smart Receipt Desktop System" is licensed exclusively for internal operational,
+financial, and administrative use by authorized personnel of Suphanburi Vocational College
+(SPVC) and its affiliated departments. Installation and use are permitted only on
+college-owned or officially authorized workstations for managing student tuition collection,
+receipt issuance, and financial reporting.
+
+2. Restrictions and User Obligations
+Authorized users agree to comply with the following conditions:
+(a) Do not redistribute, sublicense, sell, or transfer the software or its source code
+    to unauthorized third parties outside the college/department.
+(b) Do not tamper with, bypass, or directly modify the underlying SQLite/PostgreSQL
+    database files or the SHA-256 tamper-evident audit logs outside normal application workflows.
+(c) Maintain the confidentiality of assigned user credentials (ADMIN, FINANCE, or AUDITOR roles).
+    Each user is accountable for actions recorded under their authenticated session.
+
+3. Confidentiality, Data Ownership & PDPA Compliance
+All student records, identification data, tuition payment histories, and financial reports
+processed by this software remain the sole property of the institution. Users must handle,
+export, and store all personal and financial records in strict compliance with the
+Personal Data Protection Act (PDPA) and institutional accounting regulations.
+
+4. Data Backups & Operational Verification
+While the software incorporates automated database backups on exit and cryptographic
+audit-chain verification, the finance department and system administrators remain
+responsible for maintaining regular off-machine backups and verifying daily collection
+reports and printed receipts in accordance with standard government accounting procedures.
+
+5. Disclaimer of Warranty
+This software is provided "AS IS" for internal institutional use without express or implied
+warranties of any kind. In no event shall the authors or the institution be liable for
+data loss or operational interruption resulting from hardware failure, operating system
+corruption, malware, or misuse outside documented procedures.
+========================================================================

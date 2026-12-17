@@ -1,6 +1,6 @@
 # 🧾 ระบบออกใบเสร็จรับเงินค่าเทอม วิทยาลัยอาชีวศึกษาสุพรรณบุรี (SPVC Smart Receipt Desktop System)
 
-> 📄 **เอกสารฉบับเต็ม:** สามารถอ่านเอกสารประกอบโครงการและคู่มือการใช้งานฉบับสมบูรณ์ได้ที่ไฟล์ [DOCUMENTATION.md](./DOCUMENTATION.md) หรือดูรายละเอียดทั้งหมดด้านล่างนี้
+> 📄 **เอกสารฉบับเต็ม:** สามารถอ่านเอกสารประกอบโครงการและคู่มือการใช้งานฉบับสมบูรณ์ได้ที่ไฟล์ [docs/DOCUMENTATION.md](./docs/DOCUMENTATION.md) หรือดูรายละเอียดทั้งหมดด้านล่างนี้
 
 ระบบโปรแกรมเดสก์ท็อป (Windows Desktop Application) สำหรับ **งานการเงินและบัญชี วิทยาลัยอาชีวศึกษาสุพรรณบุรี** ออกแบบมาเพื่อ **การออกใบเสร็จรับเงินค่าเทอมที่ยืดหยุ่นที่สุด หน้าจอสะอาดตา (Ultra-Clean Corporate UI) ตัวหนังสือใหญ่ชัดเจนไม่ล้นขอบจอ** พร้อมระบบฐานข้อมูล **SQLite WAL (ACID) + รองรับ PostgreSQL** ที่จัดเก็บข้อมูลได้หลายแสนรายการอย่างปลอดภัย
 
@@ -9,10 +9,11 @@
 ## 📑 สารบัญ (Table of Contents)
 1. [เทคโนโลยีและไลบรารีที่ใช้ (Tech Stack)](#1-เทคโนโลยีและไลบรารีที่ใช้-tech-stack)
 2. [โครงสร้างโปรเจค (Project Structure)](#2-โครงสร้างโปรเจค-project-structure)
-3. [ระบบฐานข้อมูล โครงสร้างตาราง และตำแหน่งที่ตั้ง (Database Architecture)](#3-ระบบฐานข้อมูล-โครงสร้างตาราง-และตำแหน่งที่ตั้ง-database-architecture)
-4. [ระบบความปลอดภัยและการตรวจสอบย้อนหลัง (Security & Compliance)](#4-ระบบความปลอดภัยและการตรวจสอบย้อนหลัง-security--compliance)
-5. [คู่มือการใช้งานโปรแกรมฉบับสมบูรณ์ (User Manual)](#5-คู่มือการใช้งานโปรแกรมฉบับสมบูรณ์-user-manual)
-6. [การแก้ไขปัญหาเบื้องต้น (Troubleshooting & FAQ)](#6-การแก้ไขปัญหาเบื้องต้น-troubleshooting--faq)
+3. [การติดตั้งและสร้างตัวติดตั้ง (Build & Install)](#3-การติดตั้งและสร้างตัวติดตั้ง-build--install)
+4. [ระบบฐานข้อมูล โครงสร้างตาราง และตำแหน่งที่ตั้ง (Database Architecture)](#4-ระบบฐานข้อมูล-โครงสร้างตาราง-และตำแหน่งที่ตั้ง-database-architecture)
+5. [ระบบความปลอดภัยและการตรวจสอบย้อนหลัง (Security & Compliance)](#5-ระบบความปลอดภัยและการตรวจสอบย้อนหลัง-security--compliance)
+6. [คู่มือการใช้งานโปรแกรมฉบับสมบูรณ์ (User Manual)](#6-คู่มือการใช้งานโปรแกรมฉบับสมบูรณ์-user-manual)
+7. [การแก้ไขปัญหาเบื้องต้น (Troubleshooting & FAQ)](#7-การแก้ไขปัญหาเบื้องต้น-troubleshooting--faq)
 
 ---
 
@@ -34,7 +35,7 @@
 | **Security & Crypto** | **`hashlib`, `os`** | แฮชรหัสผ่าน PBKDF2 (120,000 รอบ), SHA-256 Hash Chain และ PDPA Data Masking | `core/security.py`, `core/database.py` |
 | **Backup & Archive** | **`sqlite3.backup`, `zipfile`** | สำรองฐานข้อมูล Online Hot Backup (.db) และบีบอัด Zip Full Backup พร้อมหลักฐาน | `core/config.py` |
 | **Webhook / Alert** | **`urllib.request`, `threading`** | ส่งแจ้งเตือนธุรกรรมเบื้องหลัง (Background Thread) ไปยัง LINE, Discord หรือ n8n | `exporters/webhook_exporter.py` |
-| **Build & Packaging** | **PyInstaller** | แพ็กเกจแอปพลิเคชันเป็นไฟล์ Executable (.exe) สำหรับใช้งานบน Windows ทันที | `CollegeFinanceGodApp.spec` |
+| **Build & Packaging** | **PyInstaller** | แพ็กเกจแอปพลิเคชันเป็นไฟล์ Executable (.exe) สำหรับใช้งานบน Windows ทันที | `installer/CollegeFinanceGodApp.spec` |
 | **Testing** | **`pytest`, `unittest`, PIL** | ชุดทดสอบระบบอัตโนมัติ (Automated Unit & Integration Test Suite) | `tests/` |
 
 ---
@@ -43,14 +44,22 @@
 
 ```text
 CollegeFinanceGodApp/
-├── main.py                        # จุดเริ่มต้นการทำงานของโปรแกรม (Application Entry Point & Controller)
-├── config.json                    # ไฟล์ตั้งค่าระบบ (ชื่อสถานศึกษา, เล่มที่/ช่วงเลขที่ใบเสร็จ, โฟลเดอร์ส่งออก ฯลฯ)
-├── Run_SPVC_Receipt.bat           # ไฟล์ Batch สำหรับดับเบิลคลิกเปิดโปรแกรมบน Windows
-├── SPVC_Receipt_App.exe           # ไฟล์ Executable (.exe) สำหรับเปิดโปรแกรมโดยตรงหรือทำ Shortcut บน Desktop
-├── CollegeFinanceGodApp.spec      # ไฟล์ตั้งค่าสำหรับสั่ง Build โปรแกรมเป็น .exe ด้วย PyInstaller
+├── SPVC_SmartReceipt_Setup_v2.0.0.exe  # ตัวติดตั้งโปรแกรม Windows (ไฟล์ .exe เดียวที่ Root ของโปรเจค)
+├── main.py                             # จุดเริ่มต้นการทำงานของโปรแกรม (Application Entry Point & Controller)
+├── Start_App.bat                       # ไฟล์ Batch สำหรับดับเบิลคลิกเปิดโปรแกรมจากซอร์สโค้ดบน Windows
+├── build.ps1                           # สคริปต์คำสั่งเดียวสำหรับ Build ตัวติดตั้ง .exe มาไว้ที่ Root
+├── config.json                         # ไฟล์ตั้งค่าระบบ (ชื่อสถานศึกษา, เล่มที่/ช่วงเลขที่ใบเสร็จ, โฟลเดอร์ส่งออก ฯลฯ)
+├── requirements.txt                    # รายการไลบรารี Python ที่ต้องใช้
+├── README.md                           # เอกสารภาพรวมและคู่มือการใช้งานโปรเจค
+├── docs/                          # 📚 เอกสารประกอบโครงการและเครื่องมือสร้าง HTML
+│   ├── DOCUMENTATION.md           # เอกสารประกอบโครงการและคู่มือการใช้งานฉบับสมบูรณ์
+│   └── generate_doc_html.py       # สคริปต์แปลง DOCUMENTATION.md เป็นไฟล์ HTML
+├── installer/                     # 📦 สคริปต์และไฟล์ตั้งค่าสำหรับ Build และสร้างตัวติดตั้ง Windows
+│   ├── build.ps1                  # สคริปต์ Build แบบคำสั่งเดียว (PyInstaller + Inno Setup)
+│   ├── CollegeFinanceGodApp.spec  # ไฟล์ตั้งค่า PyInstaller (.exe)
+│   ├── setup.iss                  # สคริปต์ Inno Setup สำหรับสร้างไฟล์ติดตั้ง Windows
+│   └── version_info.txt           # เทมเพลตข้อมูลเวอร์ชันไฟล์ Executable (.exe)
 ├── tests/                         # ชุดทดสอบระบบอัตโนมัติ (Core, Exporters, UI Tests)
-├── README.md                      # เอกสารภาพรวมและคู่มือการใช้งานโปรเจค
-├── DOCUMENTATION.md               # เอกสารประกอบโครงการและคู่มือการใช้งานฉบับสมบูรณ์
 │
 ├── core/                          # 📦 โมดูลหลักด้านฐานข้อมูล ความปลอดภัย และการตั้งค่า (Backend Core)
 │   ├── __init__.py
@@ -94,7 +103,46 @@ CollegeFinanceGodApp/
 
 ---
 
-## 3. ระบบฐานข้อมูล โครงสร้างตาราง และตำแหน่งที่ตั้ง (Database Architecture)
+## 3. การติดตั้งและสร้างตัวติดตั้ง (Build & Install)
+
+### 3.1 การติดตั้งสำหรับผู้ใช้งานทั่วไป (Windows Installer)
+1. ดาวน์โหลดไฟล์ตัวติดตั้ง **`SPVC_SmartReceipt_Setup_v2.0.0.exe`** ที่อยู่หน้า Root ของโปรเจคนี้โดยตรง (ไฟล์ `.exe` ตัวเดียวครบจบ)
+2. ดับเบิลคลิกไฟล์ติดตั้ง (รองรับภาษาไทย/อังกฤษ และติดตั้งได้ทั้งระดับผู้ใช้ทั่วไปโดยไม่ต้องใช้สิทธิ์ Admin หรือเลือกติดตั้งทั้งเครื่องได้)
+3. เลือกสร้างทางลัดบนหน้าจอ (Desktop Shortcut) และเปิดโปรแกรมทันทีหลังติดตั้งเสร็จ
+4. ข้อมูลผู้ใช้และฐานข้อมูล (`college_finance.db`, `config.json`, `backups/`, `evidence/`) จะถูกจัดเก็บแยกอย่างปลอดภัยใน `%LocalAppData%\CollegeFinanceGodApp\` เพื่อไม่ให้ติดสิทธิ์ UAC ของ Windows (หากต้องการพกพาแบบ Portable ให้สร้างไฟล์เปล่าชื่อ `portable.flag` ไว้ข้าง `SPVC_Smart_Receipt.exe`)
+5. เมื่อเปิดใช้งานครั้งแรก ระบบจะแสดง **ตัวช่วยตั้งค่าเริ่มต้น (First-Run Setup Wizard)** สำหรับกำหนดชื่อสถานศึกษา, เลขที่ใบเสร็จ, โฟลเดอร์ส่งออก และบัญชีผู้ดูแลระบบ
+
+### 3.2 การรันจากซอร์สโค้ด (Development Mode)
+```powershell
+# 1. ติดตั้งไลบรารีที่จำเป็น
+pip install -r requirements.txt
+
+# 2. รันโปรแกรม
+python main.py
+# หรือดับเบิลคลิก Start_App.bat
+```
+
+### 3.3 การ Build ไฟล์ติดตั้ง Windows (One-Command Build)
+โปรเจคมีสคริปต์ `installer/build.ps1` ที่รวมขั้นตอน **PyInstaller (`onedir`)** + **Inno Setup (`ISCC.exe`)** ไว้ในคำสั่งเดียว:
+```powershell
+# สั่ง Build ทั้งโฟลเดอร์แอปและตัวติดตั้ง Windows Setup (.exe)
+.\installer\build.ps1
+
+# หรือระบุ -InstallDeps เพื่อตรวจสอบ/ติดตั้งแพ็กเกจจาก requirements.txt ก่อน Build
+.\installer\build.ps1 -InstallDeps
+
+# ระบุเวอร์ชัน (X.Y.Z) — ใช้ค่าเดียวกันทั้ง .exe, ตัวติดตั้ง และชื่อไฟล์ Setup (ค่าเริ่มต้น 2.0.0)
+.\installer\build.ps1 -Version 2.0.1
+
+# หมายเหตุ: .\build.ps1 ที่รากโปรเจคเป็นเพียง wrapper ที่เรียก installer\build.ps1
+```
+- **แหล่งไฟล์ Build เดียว (Single source of truth)**: ไฟล์ Build ทั้งหมดอยู่ที่ `installer/` เท่านั้น (`build.ps1`, `CollegeFinanceGodApp.spec`, `version_info.txt` (เทมเพลต), `setup.iss`, `assets/`)
+- **ผลลัพธ์จาก Inno Setup (ตัวเดียวที่ Root)**: `SPVC_SmartReceipt_Setup_v2.0.0.exe` (สคริปต์จะล้างโฟลเดอร์ชั่วคราว `build/` และ `dist/` ให้อัตโนมัติหลังสร้างตัวติดตั้งเสร็จ เพื่อให้เหลือไฟล์ `.exe` ตัวเดียวที่ Root — ใช้ `-KeepIntermediate` หากต้องการเก็บไฟล์ชั่วคราวไว้ตรวจสอบ)
+- **หมายเหตุ**: หากเครื่องยังไม่มี Inno Setup 6 สามารถติดตั้งได้ด้วยคำสั่ง `winget install JRSoftware.InnoSetup` หรือดาวน์โหลดจาก https://jrsoftware.org/isdl.php
+
+---
+
+## 4. ระบบฐานข้อมูล โครงสร้างตาราง และตำแหน่งที่ตั้ง (Database Architecture)
 
 ### 3.1 ฐานข้อมูลอยู่ที่ไหน? (Database Location)
 ข้อมูลทั้งหมดถูกจัดเก็บไว้ภายในโฟลเดอร์ `data/` ของโปรเจคโดยตรง:
@@ -128,11 +176,11 @@ CollegeFinanceGodApp/
 | 10 | `course_catalog` | คลังรายวิชาสำหรับพิมพ์บัตรลงทะเบียน (อศท.28) | `id` | ใช้เลือกวิชาเข้า `student_course_registrations` |
 | 11 | `student_course_registrations` | รายการวิชาที่นักศึกษาลงทะเบียนในภาคเรียน (อศท.28) | `id` | เชื่อมโยงรหัสนักศึกษา `students.student_code` |
 
-> 💡 **โครงสร้างคอลัมน์อย่างละเอียดทั้ง 11 ตาราง:** สามารถดูชนิดข้อมูล (Type), Constraints และคำอธิบายคอลัมน์ทุกฟิลด์ได้ที่ [DOCUMENTATION.md หมวด 4.4](./DOCUMENTATION.md#44-โครงสร้างคอลัมน์ของแต่ละตารางอย่างละเอียด-detailed-table-schemas)
+> 💡 **โครงสร้างคอลัมน์อย่างละเอียดทั้ง 11 ตาราง:** สามารถดูชนิดข้อมูล (Type), Constraints และคำอธิบายคอลัมน์ทุกฟิลด์ได้ที่ [docs/DOCUMENTATION.md หมวด 4.4](./docs/DOCUMENTATION.md#44-โครงสร้างคอลัมน์ของแต่ละตารางอย่างละเอียด-detailed-table-schemas)
 
 ---
 
-## 4. ระบบความปลอดภัยและการตรวจสอบย้อนหลัง (Security & Compliance)
+## 5. ระบบความปลอดภัยและการตรวจสอบย้อนหลัง (Security & Compliance)
 
 1. **การเข้ารหัสรหัสผ่าน (`PBKDF2-HMAC-SHA256`)**: เข้ารหัสรหัสผ่านถึง `120,000` รอบ พร้อมสุ่ม `Salt` 16 ไบต์ (`salt_hex$hash_hex`) ใน `core/security.py`
 2. **การกำหนดสิทธิ์ตามบทบาท (`RBAC`)**: แบ่งสิทธิ์เป็น `ADMIN` (จัดการได้ทุกส่วน), `FINANCE` (ออกใบเสร็จและจัดการข้อมูลนักศึกษา), และ `AUDITOR` (ตรวจสอบข้อมูลอย่างเดียว)
@@ -146,11 +194,11 @@ CollegeFinanceGodApp/
 
 ---
 
-## 5. คู่มือการใช้งานโปรแกรมฉบับสมบูรณ์ (User Manual)
+## 6. คู่มือการใช้งานโปรแกรมฉบับสมบูรณ์ (User Manual)
 
 ### 5.1 วิธีเปิดใช้งานโปรแกรม
-1. ดับเบิลคลิกที่ไฟล์ **`SPVC_Receipt_App.exe`** (หรือคลิกขวา ➔ *Send to* ➔ *Desktop (create shortcut)* เพื่อวางบนหน้าจอ Desktop)
-2. หรือดับเบิลคลิกไฟล์ **`Run_SPVC_Receipt.bat`**
+1. ดับเบิลคลิกที่ไฟล์ **`Start_App.bat`** (หรือสร้าง Shortcut บน Desktop ไปยัง `Start_App.bat`)
+2. หรือเปิดจากไฟล์ Executable **`dist/SPVC_Smart_Receipt/SPVC_Smart_Receipt.exe`** (หลัง Build หรือติดตั้งจาก Installer)
 3. หรือรันผ่านคำสั่ง Python:
    ```powershell
    python main.py
@@ -227,7 +275,7 @@ CollegeFinanceGodApp/
 
 ---
 
-## 6. การแก้ไขปัญหาเบื้องต้น (Troubleshooting & FAQ)
+## 7. การแก้ไขปัญหาเบื้องต้น (Troubleshooting & FAQ)
 
 | ปัญหาที่พบ | สาเหตุที่เป็นไปได้ | แนวทางแก้ไข |
 | :--- | :--- | :--- |

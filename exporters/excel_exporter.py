@@ -1,5 +1,6 @@
 import os
 from typing import Any, Dict, List
+from core.config import get_current_buddhist_year
 from exporters.base import BaseFinanceExporter, safe_float, safe_int, safe_str
 
 try:
@@ -17,7 +18,11 @@ class ExcelFinanceExporter(BaseFinanceExporter):
             raise RuntimeError("Module 'openpyxl' is not installed.")
 
         os.makedirs(os.path.dirname(os.path.abspath(self.save_path)), exist_ok=True)
+        meta = metadata if isinstance(metadata, dict) else {}
         data = data if isinstance(data, dict) else {}
+        default_fiscal_year = safe_str(meta.get("fiscal_year") or get_current_buddhist_year())
+        term_suffix_val = safe_str(data.get("term_code") or meta.get("current_semester"))
+        term_suffix = f" [ภาคเรียน {term_suffix_val}]" if term_suffix_val else ""
         transactions: List[Dict[str, Any]] = data.get("transactions", []) or []
         students: List[Dict[str, Any]] = data.get("students", []) or []
         budgets: List[Dict[str, Any]] = data.get("budgets", []) or []
@@ -55,13 +60,14 @@ class ExcelFinanceExporter(BaseFinanceExporter):
                 ])
 
             ws_stu = wb.create_sheet(title="Student Tuition")
-            ws_stu.append([f"{self.college_name} - รายงานสถานะค่าเทอมและลูกหนี้การศึกษา (แยกตามระดับชั้น ปวช./ปวส./ป.ตรี และแผนกวิชา)"])
+            ws_stu.append([f"{self.college_name} - รายงานสถานะค่าเทอมและลูกหนี้การศึกษา (แยกตามระดับชั้น ปวช./ปวส./ป.ตรี และแผนกวิชา){term_suffix}"])
             ws_stu.append([])
             ws_stu.append(["รหัสนักศึกษา", "ชื่อ-นามสกุล", "ระดับชั้น", "กลุ่มเรียน/ห้อง", "แผนกวิชา", "สาขางาน", "ประเภททุน", "ค่าเทอมรวม", "ชำระแล้ว", "ค้างชำระ", "สถานะ"])
             for st in students:
                 tot_fee = safe_float(st.get("total_fee"))
                 paid_amt = safe_float(st.get("paid_amount"))
                 bal = max(0.0, tot_fee - paid_amt)
+                st_status = safe_str(st.get("status") or "UNPAID").upper()
                 ws_stu.append([
                     safe_str(st.get("student_code")),
                     safe_str(st.get("full_name")),
@@ -73,7 +79,7 @@ class ExcelFinanceExporter(BaseFinanceExporter):
                     tot_fee,
                     paid_amt,
                     bal,
-                    safe_str(st.get("status") or "UNPAID"),
+                    st_status,
                 ])
 
             ws_bgt = wb.create_sheet(title="Department Budgets")
@@ -88,7 +94,7 @@ class ExcelFinanceExporter(BaseFinanceExporter):
                 ws_bgt.append([
                     safe_str(b.get("dept_code")),
                     safe_str(b.get("dept_name")),
-                    safe_str(b.get("fiscal_year") or "2569"),
+                    safe_str(b.get("fiscal_year") or default_fiscal_year),
                     alloc,
                     spent,
                     rem,
@@ -191,7 +197,7 @@ class ExcelFinanceExporter(BaseFinanceExporter):
         # ------------------------------------------------------------------
         ws_stu = wb.create_sheet(title="Student Tuition")
 
-        ws_stu.cell(row=1, column=1, value=f"{self.college_name} - รายงานสถานะค่าเทอมและลูกหนี้การศึกษา (แยกตามระดับชั้น ปวช./ปวส./ป.ตรี และแผนกวิชา)").font = font_title
+        ws_stu.cell(row=1, column=1, value=f"{self.college_name} - รายงานสถานะค่าเทอมและลูกหนี้การศึกษา (แยกตามระดับชั้น ปวช./ปวส./ป.ตรี และแผนกวิชา){term_suffix}").font = font_title
         headers_stu = ["รหัสนักศึกษา", "ชื่อ-นามสกุล", "ระดับชั้น", "กลุ่มเรียน/ห้อง", "แผนกวิชา", "สาขางาน", "ประเภททุน", "ค่าเทอมรวม", "ชำระแล้ว", "ค้างชำระ", "สถานะ"]
         for c_idx, h in enumerate(headers_stu, 1):
             c = ws_stu.cell(row=3, column=c_idx, value=h)
@@ -201,7 +207,7 @@ class ExcelFinanceExporter(BaseFinanceExporter):
 
         for r_idx, st in enumerate(students, 1):
             row_num = 3 + r_idx
-            st_status = safe_str(st.get("status") or "UNPAID")
+            st_status = safe_str(st.get("status") or "UNPAID").upper()
             tot_fee = safe_float(st.get("total_fee"))
             paid_amt = safe_float(st.get("paid_amount"))
             bal = max(0.0, tot_fee - paid_amt)
@@ -267,7 +273,7 @@ class ExcelFinanceExporter(BaseFinanceExporter):
             vals = [
                 safe_str(b.get("dept_code")),
                 safe_str(b.get("dept_name")),
-                safe_str(b.get("fiscal_year") or "2569"),
+                safe_str(b.get("fiscal_year") or default_fiscal_year),
                 alloc,
                 spent,
                 rem,
@@ -527,7 +533,7 @@ class ExcelFinanceExporter(BaseFinanceExporter):
                 r_idx,
                 safe_str(r.get("receipt_no")),
                 safe_str(r.get("receipt_date")),
-                safe_str(r.get("term_code")),
+                safe_str(r.get("term_code") or r.get("term")),
                 safe_str(r.get("student_code")),
                 safe_str(r.get("snapshot_student_name")),
                 safe_str(r.get("snapshot_education_level")),

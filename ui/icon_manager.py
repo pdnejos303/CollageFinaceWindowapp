@@ -130,7 +130,10 @@ class IconManager:
         """Generates all PNG icons to disk if not already present."""
         if cls._icons_ensured:
             return
-        os.makedirs(cls.ICONS_DIR, exist_ok=True)
+        try:
+            os.makedirs(cls.ICONS_DIR, exist_ok=True)
+        except OSError:
+            pass  # read-only install dir; bundled icons are used as-is
         test_file = os.path.join(cls.ICONS_DIR, "dashboard_normal.png")
         gallery_file = os.path.join(cls.ICONS_DIR, "gallery_normal.png")
         if os.path.exists(test_file) and os.path.exists(gallery_file):
@@ -266,14 +269,19 @@ class IconManager:
 
     @classmethod
     def _save_icon(cls, image: Image.Image, filename: str):
+        out_path = os.path.join(cls.ICONS_DIR, filename)
+        if os.path.exists(out_path):
+            return
         # Save at high resolution (128x128) so CTkImage renders crisp on high-DPI screens
         target_size = (128, 128) if (image.width >= 128 and image.height >= 128) else (image.width, image.height)
         if image.size != target_size:
             resized = image.resize(target_size, Image.Resampling.LANCZOS)
         else:
             resized = image
-        out_path = os.path.join(cls.ICONS_DIR, filename)
-        resized.save(out_path, format="PNG")
+        try:
+            resized.save(out_path, format="PNG")
+        except OSError:
+            pass
 
     @classmethod
     def get_icon(cls, name: str, state: str = "normal", size: Tuple[int, int] = (20, 20)) -> ctk.CTkImage:

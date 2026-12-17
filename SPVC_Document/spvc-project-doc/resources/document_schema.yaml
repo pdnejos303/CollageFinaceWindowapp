@@ -1,0 +1,135 @@
+# SPVC Project Report YAML Schema (v2.4 — Progressive Disclosure & Strict Zero-Vision)
+# ZERO-VISION: NEVER call read_file/Vision on .pdf/.png/.jpg files; use validate_spvc_docx.py --pdf & inspect_source_data.py.
+# Scaffold:  python SPVC_Document/spvc-project-doc/scripts/generate_spvc_docx.py --init-scaffold <dir> --level pws --mode report
+#            (creates project_context.md + meta.yaml + chapters/*.md + figures/)
+# Lint:      python SPVC_Document/spvc-project-doc/scripts/lint_spvc_input.py --input <yaml_or_dir> [--chapter 1] --compact
+# Build:     python SPVC_Document/spvc-project-doc/scripts/generate_spvc_docx.py --input <yaml_or_dir> [--chapter 1] --output <out.docx>
+# Export:    python SPVC_Document/spvc-project-doc/scripts/export_and_render_pdf.py --docx <out.docx> --pdf <out.pdf> --update-docx --export-only
+# Gate A:    python SPVC_Document/spvc-project-doc/scripts/validate_spvc_docx.py --input <out.docx> --pdf <out.pdf> --compact
+# Gate B:    python SPVC_Document/spvc-project-doc/scripts/inspect_source_data.py <out.pdf> --info  # (--layout --pages 1-12 / <figures_dir> / <out.docx>)
+
+settings:
+  document_mode: "report"                   # "report" | "proposal" | "manual"
+  # SPVC vs. OVEC switches (confirm with advisor; see references/formatting_and_qa.md)
+  font_name: "TH Sarabun New"               # "TH Sarabun New" | "TH SarabunPSK" | "Angsana New" | "Cordia New"
+  body_font_size: 16                        # pt (optional: chapter_title_size 20, chapter_subtitle_size 18, h1_size..h3_size 16)
+  front_matter_page_numbers: "thaiLetters"  # "thaiLetters" (ก, ข, ค...) | "none" (OVEC p.80)
+  numbering_style: "continuous"             # "continuous" (1..N through appendices) | "by_chapter"
+  heading_style: "numbered"                 # "numbered" (1.1-5.3) | "unnumbered" (OVEC p.80)
+  table_prefix: "ตารางที่"                  # "ตารางที่" (SPVC) | "ตาราง" (OVEC p.81)
+  table_border_style: "full_grid"           # "full_grid" | "academic_double" (non-final splits = single bottom)
+  body_alignment: "thai_distribute"         # "thai_distribute" | "justify" | "left"
+  bibliography_alignment: "left"            # ALWAYS "left" (OVEC p.82; never thaiDistribute)
+  include_approval_page: true               # SPVC ปวส.: true | OVEC p.78 minimal: false
+  include_english_abstract: true            # SPVC ปวส.: true | OVEC p.78 minimal: false
+  include_acknowledgement: true             # SPVC ปวส.: true | OVEC p.78 minimal: false
+  include_toc: true
+  include_list_of_tables: true
+  include_list_of_figures: true
+  allow_landscape: false                    # false (default: strict Portrait A4 throughout) | true (opt-in landscape)
+
+metadata:
+  college_name_th: "[กรอกข้อมูลจริง: ชื่อวิทยาลัย]"
+  college_name_en: "[Fill: Official English College Name]"
+  office_th: "สำนักงานคณะกรรมการการอาชีวศึกษา กระทรวงศึกษาธิการ"
+  logo_path: ""                             # Relative/abs PNG/JPG ("" draws placeholder box; audit via inspect_source_data.py)
+  document_type_th: "รายงานโครงงานพัฒนาสมรรถนะวิชาชีพ"
+  project_title_th: "[กรอกข้อมูลจริง: ชื่อโครงงานภาษาไทย]"
+  project_title_en: "[Fill: Project Title in English]"
+  level_th: "ประกาศนียบัตรวิชาชีพชั้นสูง (ปวส.)"
+  department_th: "[กรอกข้อมูลจริง: สาขาวิชา]"
+  course_code_th: "[กรอกข้อมูลจริง: 3xxxx-8501 โครงงาน]"
+  semester_th: "[กรอกข้อมูลจริง: ภาคเรียนที่ 2]"
+  academic_year_th: "[กรอกข้อมูลจริง: 2569]"
+  academic_year_en: "[Fill: 2026]"
+  authors:
+    - name_th: "[กรอกข้อมูลจริง: ชื่อ-สกุล]"
+      name_en: "[Fill: Firstname Lastname]"
+      student_id: "[กรอกข้อมูลจริง: รหัสนักศึกษา]"
+      role: "หัวหน้ากลุ่ม"                  # หัวหน้ากลุ่ม | รองหัวหน้ากลุ่ม | สมาชิก | ผู้จัดทำ
+      bio:
+        photo_path: ""                      # Optional portrait PNG/JPG (e.g., ../user_inputs/images/02_author_photos/author1.png)
+        birth_date: "[กรอกข้อมูลจริง: วัน เดือน ปีเกิด]"
+        address: "[กรอกข้อมูลจริง: ที่อยู่ปัจจุบัน]"
+        education: ["[กรอกข้อมูลจริง: ประวัติการศึกษา]"]
+        contact: "[กรอกข้อมูลจริง: อีเมล / เบอร์โทร]"
+  advisors:                                 # Omit co-advisor if none; NEVER leave "(ถ้ามี)"!
+    - {role: "ครูที่ปรึกษาโครงงาน", name: "[กรอกข้อมูลจริง: ชื่อครูที่ปรึกษา]"}
+    - {role: "ครูประจำวิชาโครงงาน", name: "[กรอกข้อมูลจริง: ชื่อครูประจำวิชา]"}
+  approval:
+    committee:
+      - {role: "ประธานกรรมการ", name: "[กรอกข้อมูลจริง: ประธานกรรมการ]"}
+      - {role: "กรรมการ", name: "[กรอกข้อมูลจริง: กรรมการ]"}
+      - {role: "กรรมการและเลขานุการ", name: "[กรอกข้อมูลจริง: กรรมการและเลขานุการ]"}
+    department_head: {role: "หัวหน้าแผนกวิชา", name: "[กรอกข้อมูลจริง: หัวหน้าแผนกวิชา]"}
+    director: {role: "ผู้อำนวยการสถานศึกษา", name: "[กรอกข้อมูลจริง: ผู้อำนวยการ]"}
+    approval_date_th: "[กรอกข้อมูลจริง: วันที่ ... เดือน ... พ.ศ. 2569]"
+
+abstract_th:
+  paragraphs: ["สรุปวัตถุประสงค์ วิธีดำเนินการ และผลลัพธ์ให้กระชับจบใน 1 หน้า"]
+  keywords: ["คำสำคัญ 1", "คำสำคัญ 2"]
+abstract_en:
+  paragraphs: ["Concise English abstract fitting cleanly on 1 page (JUSTIFY) matching Thai facts."]
+  keywords: ["Keyword 1", "Keyword 2"]
+acknowledgement:
+  paragraphs: ["กล่าวขอบคุณผู้มีส่วนเกี่ยวข้องให้จบใน 1 หน้า"]
+  sign_off: "ผู้จัดทำ"                        # "ผู้จัดทำ" (solo) | "คณะผู้จัดทำ" (group)
+
+# Modular (preferred): set chapters_dir: "chapters" (ch01..05.md) OR use YAML `!include chapters/ch01.yaml`.
+# Blocks: paragraph, subheading (alias: heading), list (nested items), quote, table, figure, code, equation.
+# Inline: **bold**, *italic*, ^sup^, ~sub~, {{ref:id}}. Any section/block supports `page_break_before: true`.
+chapters:
+  - number: 1
+    title: "บทนำ"                           # Optional: title_lines: ["บรรทัดบนยาวกว่า", "บรรทัดล่างสั้นกว่า"]
+    sections:
+      - id: "1.1"
+        title: "ความเป็นมาและความสำคัญของปัญหา"
+        blocks:
+          - {type: "paragraph", text: "อธิบายปัญหาและ **คำสำคัญ** อ้างอิง {{ref:tbl_plan}} และ (คณะกรรมการการอาชีวศึกษา, สำนักงาน. 2563 : 57)"}
+      - id: "1.2"
+        title: "วัตถุประสงค์ของการวิจัย"
+        blocks:
+          - {type: "subheading", level: 2, in_toc: false, title: "โครงงานวิจัยฉบับนี้มีวัตถุประสงค์เพื่อ"}
+          - {type: "list", style: "numbered", items: ["พัฒนาระบบ...", "ทดสอบและประเมินผล..."]}
+      - id: "1.3"
+        title: "สมมติฐานการวิจัย"           # Omit if unused; NEVER leave "(ถ้ามี)"!
+        blocks:
+          - {type: "quote", text: "ข้อความคัดลอกยาวเกิน 3 บรรทัด เยื้องซ้าย 0.57 นิ้ว ตามเกณฑ์ สอศ. หน้า 81"}
+      - id: "1.4"
+        title: "ขอบเขตและเครื่องมือ"
+        blocks:
+          - type: "table"                   # Portrait <= 5.77 in; Landscape (orientation: "landscape") <= 9.69 in
+            id: "tbl_plan"                  # Referenced via {{ref:tbl_plan}}
+            title: "แผนการดำเนินงานโครงงาน (18 สัปดาห์)"
+            headers: ["ขั้นตอน", "สัปดาห์", "ผลลัพธ์"]
+            col_widths: ["40%", "20%", "40%"]  # Inches (col_widths_in) or %; font_size: 14 for >=6 cols
+            font_size: 15
+            compact: false
+            border_style: "full_grid"       # Optional override: "full_grid" | "academic_double"
+            summary_rows: [-1]              # Bold + #F2F4F8 (auto-detects รวม...)
+            split_at_rows: "auto"           # "auto" or [r1, r2] -> ตารางที่ X (ต่อ) + repeated header
+            align: ["left", "center", "left"]
+            rows:
+              - ["ขั้นเตรียมการ", "1-4", "แบบเสนอโครงงาน"]
+              - ["ขั้นดำเนินงาน", "5-14", "ระบบและรายงาน"]
+              - [{"text": "รวมระยะเวลา (1 ภาคเรียน)", "colspan": 2, "rowspan": 1}, "18 สัปดาห์"]
+            source: "สำนักงานคณะกรรมการการอาชีวศึกษา (2563 : 72-73)"
+          - {type: "code", language: "sql", caption: "คำสั่งสร้างตาราง", code: "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT);"}
+          - {type: "equation", formula: "\\bar{x} = \\frac{\\sum x}{n}", number: "(3.1)"}  # LaTeX -> native OMML (or plain `text`)
+          - {type: "paragraph", text: "หลักวิศวกรรมซอฟต์แวร์ของซอมเมอร์วิลล์ (Sommerville. 2016 : 30)"}
+          # Dense ER diagram: orientation: "landscape" (width_in <= 9.69); Ch. 4.1 must include real UI screenshots:
+          # - {type: "figure", id: "fig_er", path: "figures/er.png", caption: "แผนภาพความสัมพันธ์ข้อมูล (ER Diagram)", orientation: "landscape", width_in: 9.2, source: "ผู้จัดทำ"}
+
+bibliography:
+  auto_sort: true                           # Thai Royal Institute + English A-Z; 1:1 parity with in-text citations
+  thai:
+    - {author: "คณะกรรมการการอาชีวศึกษา, สำนักงาน.", title: "คู่มือการจัดโครงงานพัฒนาสมรรถนะวิชาชีพ.", rest: "[ออนไลน์]. สืบค้นเมื่อ 1 มกราคม 2569, จาก https://www.vec.go.th"}
+  english:
+    - {author: "Sommerville, Ian.", title: "Software Engineering.", rest: "10th ed. Boston : Pearson, 2016."}
+
+appendices:
+  - label: "ภาคผนวก ก"
+    title: "เอกสารประกอบเพิ่มเติม"
+    blocks: [{type: "paragraph", text: "พจนานุกรมข้อมูล แบบสอบถาม 16-20 ข้อ (4 ด้าน x 4-5 ข้อ ใช้เครื่องหมาย / แทนสัญลักษณ์พิเศษ) หรือผลทดสอบ"}]
+
+author_biography_title: "ประวัติผู้จัดทำ"

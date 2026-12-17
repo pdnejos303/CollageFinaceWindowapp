@@ -3,12 +3,21 @@ import re
 from typing import Any, Dict, List
 from core.config import (
     format_receipt_date_thai,
+    get_current_buddhist_year,
+    get_default_term,
     get_garuda_emblem_path,
     load_config,
     normalize_template_style,
     thai_baht_text,
 )
-from exporters.base import BaseFinanceExporter, safe_float, safe_int, safe_str
+from exporters.base import (
+    BaseFinanceExporter,
+    extract_common_receipt_fields,
+    resolve_faculty_and_major as _resolve_faculty_and_major,
+    safe_float,
+    safe_int,
+    safe_str,
+)
 
 try:
     import docx
@@ -61,23 +70,6 @@ def set_cell_borders(cell, top=None, bottom=None, left=None, right=None):
             el.set(qn("w:val"), "none")
         tcBorders.append(el)
     tcPr.append(tcBorders)
-
-
-def _resolve_faculty_and_major(data: Dict[str, Any]) -> tuple[str, str]:
-    if not isinstance(data, dict):
-        return "พาณิชยกรรม/บริหารธุรกิจ", "เทคโนโลยีธุรกิจดิจิทัล"
-    faculty = (
-        data.get("faculty")
-        or data.get("snapshot_department")
-        or data.get("snapshot_faculty")
-        or "พาณิชยกรรม/บริหารธุรกิจ"
-    )
-    major = (
-        data.get("major")
-        or data.get("snapshot_major")
-        or "เทคโนโลยีธุรกิจดิจิทัล"
-    )
-    return str(faculty).strip() or "-", str(major).strip() or "-"
 
 
 class DocxReceiptExporter(BaseFinanceExporter):
@@ -157,16 +149,18 @@ class DocxReceiptExporter(BaseFinanceExporter):
     # 1. OFFICIAL RECEIPT MATCHING EXofBill (95b999ca-2a23-4412-bbee-a3b29b8aa4e6.jpeg)
     # ==========================================================================
     def _render_official_ex_bill(self, doc, data: Dict[str, Any], meta: Dict[str, Any]):
-        college = (self.college_name or meta.get("college_name", "วิทยาลัยอาชีวศึกษาสุพรรณบุรี")).strip()
-        rcp_no = str(data.get("receipt_no", data.get("tx_code", "-")) or "-").strip()
-        raw_date = data.get("receipt_date", data.get("tx_date", ""))
-        rcp_date_th = format_receipt_date_thai(raw_date)
-        term_code = str(data.get("term_code", meta.get("current_semester", "2/2569")) or "2/2569").strip()
-        stu_name = str(data.get("full_name", data.get("snapshot_student_name", "-")) or "-").strip()
-        stu_code = str(data.get("student_code", "-") or "-").strip()
-        cls_grp = str(data.get("class_group", data.get("snapshot_class_group", data.get("education_level", "ปวช.1"))) or "ปวช.1").strip()
-        faculty_name, major_name = _resolve_faculty_and_major(data)
-        position = (data.get("cashier_position") or meta.get("cashier_position", "ครู") or "ครู").strip()
+        info = extract_common_receipt_fields(data, meta, self.college_name)
+        college = info["college"]
+        rcp_no = info["rcp_no"]
+        rcp_date_th = info["rcp_date_th"]
+        term_code = info["term_code"]
+        stu_name = info["stu_name"]
+        stu_code = info["stu_code"]
+        cls_grp = info["cls_grp"]
+        faculty_name = info["faculty_name"]
+        major_name = info["major_name"]
+        position = info["position"]
+        raw_status = info["raw_status"]
         garuda_path = get_garuda_emblem_path()
 
         # 1. Top Header 3-Column Table (Left Info | Center Garuda | Right Info)
@@ -342,14 +336,14 @@ class DocxReceiptExporter(BaseFinanceExporter):
         stu_code = safe_str(data.get("student_code") or "69219100049")
         stu_name = safe_str(data.get("full_name") or "นางสาวปรันดา เจียศิริพันธ์")
         cls_grp = safe_str(data.get("class_group") or "ปวช. 1/2")
-        fiscal_yr = safe_str(data.get("fiscal_year") or meta.get("fiscal_year", "2569"))
+        fiscal_yr = safe_str(data.get("fiscal_year") or meta.get("fiscal_year") or get_current_buddhist_year())
         major_name = safe_str(data.get("major") or "เทคโนโลยีธุรกิจดิจิทัล")
         subject_type = safe_str(data.get("subject_type") or "อุตสาหกรรมดิจิทัลและเทคโนโลยีสารสนเทศ")
         career_group = safe_str(data.get("career_group") or "ธุรกิจดิจิทัลและพาณิชย์อิเล็กทรอนิกส์")
         bank_acc = safe_str(data.get("bank_account") or "747-6-00234-2")
         bank_code = safe_str(data.get("bank_code") or "80215")
-        ontime_dates = safe_str(data.get("ontime_dates") or "12-16 ตุลาคม 2569")
-        late_dates = safe_str(data.get("late_dates") or "19-21 ตุลาคม 2569")
+        ontime_dates = safe_str(data.get("ontime_dates") or f"12-16 ตุลาคม {fiscal_yr}")
+        late_dates = safe_str(data.get("late_dates") or f"19-21 ตุลาคม {fiscal_yr}")
 
         top_p = doc.add_paragraph()
         top_p.alignment = WD_ALIGN_PARAGRAPH.RIGHT
@@ -487,17 +481,18 @@ class DocxReceiptExporter(BaseFinanceExporter):
     # 1B. MODERN V2 UPGRADED RECEIPT (.DOCX)
     # ==========================================================================
     def _render_official_ex_bill_modern(self, doc, data: Dict[str, Any], meta: Dict[str, Any]):
-        college = (self.college_name or meta.get("college_name", "วิทยาลัยอาชีวศึกษาสุพรรณบุรี")).strip()
-        rcp_no = str(data.get("receipt_no", data.get("tx_code", "-")) or "-").strip()
-        raw_date = data.get("receipt_date", data.get("tx_date", ""))
-        rcp_date_th = format_receipt_date_thai(raw_date)
-        term_code = str(data.get("term_code", meta.get("current_semester", "2/2569")) or "2/2569").strip()
-        stu_name = str(data.get("full_name", data.get("snapshot_student_name", "-")) or "-").strip()
-        stu_code = str(data.get("student_code", "-") or "-").strip()
-        cls_grp = str(data.get("class_group", data.get("snapshot_class_group", data.get("education_level", "ปวช.1"))) or "ปวช.1").strip()
-        faculty_name, major_name = _resolve_faculty_and_major(data)
-        position = (data.get("cashier_position") or meta.get("cashier_position", "ครู") or "ครู").strip()
-        raw_status = str(data.get("receipt_status", data.get("status", "ISSUED")) or "ISSUED").upper()
+        info = extract_common_receipt_fields(data, meta, self.college_name)
+        college = info["college"]
+        rcp_no = info["rcp_no"]
+        rcp_date_th = info["rcp_date_th"]
+        term_code = info["term_code"]
+        stu_name = info["stu_name"]
+        stu_code = info["stu_code"]
+        cls_grp = info["cls_grp"]
+        faculty_name = info["faculty_name"]
+        major_name = info["major_name"]
+        position = info["position"]
+        raw_status = info["raw_status"]
 
         # Header Table with Garuda in middle and Framed Document Box on right
         top_tbl = doc.add_table(rows=1, cols=3)
@@ -656,14 +651,14 @@ class DocxReceiptExporter(BaseFinanceExporter):
         stu_code = safe_str(data.get("student_code") or stu_dict.get("student_code") or "69219100049")
         stu_name = safe_str(data.get("full_name") or stu_dict.get("full_name") or "นางสาวปรันดา เจียศิริพันธ์")
         cls_grp = safe_str(data.get("class_group") or stu_dict.get("class_group") or "ปวช. 1/2")
-        fiscal_yr = safe_str(data.get("fiscal_year") or meta.get("fiscal_year", "2569"))
+        fiscal_yr = safe_str(data.get("fiscal_year") or meta.get("fiscal_year") or get_current_buddhist_year())
         major_name = safe_str(data.get("major") or stu_dict.get("major") or "เทคโนโลยีธุรกิจดิจิทัล")
         subject_type = safe_str(data.get("subject_type") or "อุตสาหกรรมดิจิทัลและเทคโนโลยีสารสนเทศ")
         career_group = safe_str(data.get("career_group") or "ธุรกิจดิจิทัลและพาณิชย์อิเล็กทรอนิกส์")
         bank_acc = safe_str(data.get("bank_account") or "747-6-00234-2")
         bank_code = safe_str(data.get("bank_code") or "80215")
-        ontime_dates = safe_str(data.get("ontime_dates") or "12-16 ตุลาคม 2569")
-        late_dates = safe_str(data.get("late_dates") or "19-21 ตุลาคม 2569")
+        ontime_dates = safe_str(data.get("ontime_dates") or f"12-16 ตุลาคม {fiscal_yr}")
+        late_dates = safe_str(data.get("late_dates") or f"19-21 ตุลาคม {fiscal_yr}")
 
         border_slate = {"val": "single", "sz": 6, "color": "CBD5E1"}
         border_navy = {"val": "single", "sz": 12, "color": "0F172A"}

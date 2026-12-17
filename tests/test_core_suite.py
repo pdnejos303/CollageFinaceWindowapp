@@ -7,6 +7,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
@@ -30,7 +31,7 @@ from core.config import (
     export_full_zip_backup,
     restore_database,
 )
-from core.database import DatabaseManager, derive_year_level_and_education_level
+from core.database import DatabaseManager, ReceiptNumberError, derive_year_level_and_education_level
 
 
 class TestCoreModels(unittest.TestCase):
@@ -622,6 +623,171 @@ class TestDatabaseManagerCore(unittest.TestCase):
 
         # Safe None handling on student code
         self.assertEqual(self.db.get_student_registered_courses(None), [])
+
+    def test_receipt_number_error_reasons_and_suggestions(self):
+        line_items = [{"fee_code": "SPVC-01", "item_name": "ค่าคู่มือ", "quantity": 1, "unit_price": 100.0, "discount": 0.0}]
+
+        # EMPTY (when no override and no next receipt number can be generated)
+        with patch.object(self.db, "get_next_receipt_no", return_value=""):
+            with self.assertRaises(ReceiptNumberError) as ctx_empty:
+                self.db.issue_flexible_receipt(
+                    student_code="692090101",
+                    line_items=line_items,
+                    payment_method="เงินสด (Cash)",
+                    actor="finance",
+                    cashier_name="คุณกนกวรรณ",
+                    role="FINANCE",
+                    receipt_no_override="",
+                )
+        self.assertEqual(ctx_empty.exception.reason, "EMPTY")
+        self.assertTrue(ctx_empty.exception.suggested_next_no)
+
+        # Issue one receipt first, then trigger DUPLICATE
+        rcp1 = self.db.issue_flexible_receipt(
+            student_code="692090101",
+            line_items=line_items,
+            payment_method="เงินสด (Cash)",
+            actor="finance",
+            cashier_name="คุณกนกวรรณ",
+            role="FINANCE",
+            receipt_no_override="700605301",
+        )
+        with self.assertRaises(ReceiptNumberError) as ctx_dup:
+            self.db.issue_flexible_receipt(
+                student_code="692090101",
+                line_items=line_items,
+                payment_method="เงินสด (Cash)",
+                actor="finance",
+                cashier_name="คุณกนกวรรณ",
+                role="FINANCE",
+                receipt_no_override=rcp1["receipt_no"],
+            )
+        self.assertEqual(ctx_dup.exception.reason, "DUPLICATE")
+        self.assertEqual(ctx_dup.exception.receipt_no, "700605301")
+        self.assertTrue(ctx_dup.exception.suggested_next_no)
+        self.assertTrue(ctx_dup.exception.suggested_reset_no)
+        self.assertNotEqual(ctx_dup.exception.suggested_next_no, "700605301")
+
+        # OUT_OF_RANGE
+        with self.assertRaises(ReceiptNumberError) as ctx_oor:
+            self.db.issue_flexible_receipt(
+                student_code="692090101",
+                line_items=line_items,
+                payment_method="เงินสด (Cash)",
+                actor="finance",
+                cashier_name="คุณกนกวรรณ",
+                role="FINANCE",
+                receipt_no_override="700605350",
+                end_no="700605310",
+            )
+        self.assertEqual(ctx_oor.exception.reason, "OUT_OF_RANGE")
+        self.assertEqual(ctx_oor.exception.end_no, "700605310")
+        self.assertTrue(ctx_oor.exception.suggested_next_no)
+        self.assertTrue(ctx_oor.exception.suggested_reset_no)
+
+    def test_auditor_seeded_and_existing_db_migration(self):
+        # Fresh DB seeds all 3 roles matching LoginWindow quick-switch buttons
+        admin_u = self.db.authenticate("admin", "admin123")
+        fin_u = self.db.authenticate("finance", "fin123")
+        aud_u = self.db.authenticate("auditor", "audit123")
+        self.assertIsNotNone(admin_u)
+        self.assertEqual(admin_u["role"], "ADMIN")
+        self.assertIsNotNone(fin_u)
+        self.assertEqual(fin_u["role"], "FINANCE")
+        self.assertIsNotNone(aud_u)
+        self.assertEqual(aud_u["role"], "AUDITOR")
+
+        # Existing legacy DB missing 'auditor' automatically migrates on init
+        with self.db._connect() as conn:
+            conn.execute("DELETE FROM users WHERE username = 'auditor'")
+            conn.commit()
+        self.assertIsNone(self.db.authenticate("auditor", "audit123"))
+
+        migrated_db = DatabaseManager(self.db_path)
+        aud_migrated = migrated_db.authenticate("auditor", "audit123")
+        self.assertIsNotNone(aud_migrated)
+        self.assertEqual(aud_migrated["role"], "AUDITOR")
+
+    def test_rbac_void_receipt_and_student_crud_enforcement(self):
+        # FINANCE and AUDITOR cannot void receipts at DB layer
+        with self.assertRaises(PermissionError):
+            self.db.void_receipt("700605308", "ลองยกเลิกโดย finance", "finance", "FINANCE")
+        with self.assertRaises(PermissionError):
+            self.db.void_receipt("700605308", "ลองยกเลิกโดย auditor", "auditor", "AUDITOR")
+        rec_still_issued = self.db.get_receipt_by_no("700605308")
+        self.assertEqual(rec_still_issued["status"], "ISSUED")
+
+        # ADMIN can void receipt
+        self.assertTrue(self.db.void_receipt("700605308", "ยกเลิกโดยหัวหน้าการเงิน", "admin", "ADMIN"))
+        self.assertEqual(self.db.get_receipt_by_no("700605308")["status"], "VOIDED")
+
+        # AUDITOR is blocked from student create/update/delete
+        with self.assertRaises(PermissionError):
+            self.db.add_student("9990001", "ทดสอบ Auditor", actor="auditor", role="AUDITOR")
+        with self.assertRaises(PermissionError):
+            self.db.update_student("692020101", "แก้ไข", "บริหารธุรกิจ", "การบัญชี", "ปวช.1/1", actor="auditor", role="AUDITOR")
+        with self.assertRaises(PermissionError):
+            self.db.delete_student("692020101", actor="auditor", role="AUDITOR")
+
+        # FINANCE can manage students
+        self.assertTrue(self.db.add_student("69990001", "นักศึกษาสร้างโดย Finance", citizen_id="1729900112233", actor="finance", role="FINANCE"))
+        self.assertTrue(self.db.update_student("69990001", "นักศึกษาแก้ไขโดย Finance", "บริหารธุรกิจ", "การบัญชี", "ปวช.1/1", actor="finance", role="FINANCE"))
+        self.assertEqual(self.db.get_student_by_code("69990001")["citizen_id"], "1729900112233")
+        self.assertTrue(self.db.delete_student("69990001", actor="finance", role="FINANCE"))
+
+        # AUDITOR cannot issue single or batch receipts, nor register courses
+        sample_item = [{"fee_code": "SPVC-01", "item_name": "ค่าคู่มือ", "quantity": 1, "unit_price": 100.0, "discount": 0.0}]
+        with self.assertRaises(PermissionError):
+            self.db.issue_flexible_receipt("692020101", sample_item, "เงินสด (Cash)", "auditor", "ผู้ตรวจสอบ", role="AUDITOR")
+        with self.assertRaises(PermissionError):
+            self.db.issue_batch_class_receipts(
+                [{"student_code": "692020101", "full_name": "ทดสอบ"}],
+                sample_item,
+                "เงินสด (Cash)",
+                "auditor",
+                "ผู้ตรวจสอบ",
+                role="AUDITOR",
+            )
+        with self.assertRaises(PermissionError):
+            self.db.save_student_registered_courses("692020101", "2/2569", [], actor="auditor", role="AUDITOR")
+        with self.assertRaises(PermissionError):
+            self.db.upsert_course_catalog("20204-9999", "วิชาทดสอบ", actor="auditor", role="AUDITOR")
+        with self.assertRaises(PermissionError):
+            self.db.open_new_academic_term("1/2570", actor="auditor", role="AUDITOR")
+        with self.assertRaises(PermissionError):
+            self.db.switch_active_term("1/2570", actor="auditor", role="AUDITOR")
+        with self.assertRaises(PermissionError):
+            self.db.promote_students(actor="auditor", role="AUDITOR", dry_run=False)
+
+        # FINANCE and AUDITOR cannot modify settings master data (fee catalog / dropdown options)
+        for denied_role in ("FINANCE", "AUDITOR"):
+            with self.assertRaises(PermissionError):
+                self.db.upsert_fee_item("SPVC-DENY", "ห้ามแก้", default_price=10.0, actor="u", role=denied_role)
+            with self.assertRaises(PermissionError):
+                self.db.delete_fee_item("SPVC-01", actor="u", role=denied_role)
+            with self.assertRaises(PermissionError):
+                self.db.add_option("FACULTY", "คณะห้ามเพิ่ม", actor="u", role=denied_role)
+            with self.assertRaises(PermissionError):
+                self.db.update_option("FACULTY", "บริหารธุรกิจ", "ใหม่", actor="u", role=denied_role)
+            with self.assertRaises(PermissionError):
+                self.db.delete_option("FACULTY", "บริหารธุรกิจ", actor="u", role=denied_role)
+
+    def test_pdpa_format_citizen_id_helper(self):
+        cid = "1729900123456"
+        self.assertEqual(SecurityManager.format_citizen_id_pdpa(cid, role="ADMIN", reveal=False), "1-7299-XXXXX-45-6")
+        self.assertEqual(SecurityManager.format_citizen_id_pdpa(cid, role="ADMIN", reveal=True), "1-7299-00123-45-6")
+        self.assertEqual(SecurityManager.format_citizen_id_pdpa(cid, role="FINANCE", reveal=True), "1-7299-XXXXX-45-6")
+        self.assertEqual(SecurityManager.format_citizen_id_pdpa(cid, role="AUDITOR", reveal=True), "1-7299-XXXXX-45-6")
+        self.assertEqual(SecurityManager.format_citizen_id_pdpa("", role="ADMIN", reveal=True), "")
+
+    def test_pdpa_format_bank_account_helper(self):
+        acc = "ธนาคารกรุงไทย 710-0-12345-6"
+        self.assertEqual(SecurityManager.format_bank_account_pdpa(acc, role="ADMIN", reveal=False), "ธนาคารกรุงไทย XXX-X-XX345-6")
+        self.assertEqual(SecurityManager.format_bank_account_pdpa(acc, role="ADMIN", reveal=True), acc)
+        self.assertEqual(SecurityManager.format_bank_account_pdpa(acc, role="FINANCE", reveal=True), "ธนาคารกรุงไทย XXX-X-XX345-6")
+        self.assertEqual(SecurityManager.format_bank_account_pdpa(acc, role="AUDITOR", reveal=True), "ธนาคารกรุงไทย XXX-X-XX345-6")
+        self.assertEqual(SecurityManager.format_bank_account_pdpa("1234567890", role="FINANCE", reveal=False), "XXX-X-XX789-0")
+        self.assertEqual(SecurityManager.format_bank_account_pdpa("", role="ADMIN", reveal=True), "")
 
 
 if __name__ == "__main__":
